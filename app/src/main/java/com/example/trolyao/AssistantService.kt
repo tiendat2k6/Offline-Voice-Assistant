@@ -1,10 +1,6 @@
 package com.example.trolyao
 
-import ai.picovoice.porcupine.Porcupine
-import ai.picovoice.rhino.Rhino
-import ai.picovoice.rhino.RhinoInference
 import android.accessibilityservice.AccessibilityService
-import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -14,9 +10,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.camera2.CameraManager
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -47,19 +40,13 @@ import com.example.trolyao.JarvisVoice.speak
 
 class AssistantService : AccessibilityService() {
 
-    private val accessKey = BuildConfig.SECRET_KEY
-    private val RHINO_MODEL_FILE = "Jarvis_Commands_en_android_v4_0_0.rhn"
     private val CHANNEL_ID = "Jarvis_Channel"
     private val NOTIFICATION_ID = 123
 
-    private var porcupine: Porcupine? = null
-    private var rhino: Rhino? = null
-    private var audioRecord: AudioRecord? = null
+    private var voiceEngine: SherpaVoiceEngine? = null
     private var cameraManager: CameraManager? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
-    private var isRunning = false
-    private var useRhino = false
     private var isPaused = false
     private var isFlashOn = false
 
@@ -81,14 +68,12 @@ class AssistantService : AccessibilityService() {
     // Biến trạng thái kiểm tra blackout_node.py
     private var isBlackoutRunning = false
 
-    // Biến đếm đã nói sai bao nhiêu câu lệnh
-    private var numberOfUnrecognized = 0
-
     // --- 1. TÍNH NĂNG ĐIỀU KHIỂN QUA THÔNG BÁO ---
     private val notificationReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == "ACTION_TOGGLE_JARVIS") {
                 isPaused = !isPaused
+                voiceEngine?.isPaused = isPaused
                 updateNotification()
                 if (isPaused) {
                     speak("Entering hibernate mode.")
@@ -123,7 +108,7 @@ class AssistantService : AccessibilityService() {
         // Điều này sẽ hiện cái thông báo "Jarvis is listening..." lên ngay lập tức
         startForeground(NOTIFICATION_ID, buildNotification())
 
-        initPicovoice() // Jarvis sẽ bắt đầu nghe ngay khi model load xong
+        initVoiceEngine() // Jarvis sẽ bắt đầu nghe ngay khi Silero VAD + Moonshine load xong
 
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Jarvis::WakeLock")
@@ -139,7 +124,7 @@ class AssistantService : AccessibilityService() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
-        Log.d("JARVIS_DEBUG", "Đang khởi tạo TTS và Picovoice song song...")
+        Log.d("JARVIS_DEBUG", "Đang khởi tạo TTS và Sherpa-ONNX (VAD + Moonshine) song song...")
     }
 
     // Hàm chào hỏi lúc mới bật Service
@@ -155,183 +140,57 @@ class AssistantService : AccessibilityService() {
     }
 
 
-    private fun initPicovoice() {
-        try {
-            porcupine = Porcupine.Builder()
-                .setAccessKey(accessKey)
-                .setKeywords(arrayOf(Porcupine.BuiltInKeyword.JARVIS, Porcupine.BuiltInKeyword.TERMINATOR))
-                .setSensitivities(floatArrayOf(0.7f, 0.7f))
-                .build(applicationContext)
+    private fun initVoiceEngine() {
+        voiceEngine = SherpaVoiceEngine(applicationContext.assets, object : SherpaVoiceEngine.Listener {
+            override fun onEngineReady() {
+                Log.d("JARVIS_DEBUG", "Hệ thống Silero VAD + Moonshine Base Ready.")
+            }
 
-            rhino = Rhino.Builder()
-                .setAccessKey(accessKey)
-                .setContextPath(RHINO_MODEL_FILE)
-                .setSensitivity(0.7f)
-                .build(applicationContext)
+            override fun onEngineError(message: String) {
+                Log.e("JARVIS_DEBUG", "Lỗi khởi tạo SherpaVoiceEngine: $message")
+            }
 
-            Log.d("JARVIS_DEBUG", "--- DANH SÁCH LỆNH PHẢI NÓI ĐÚNG ---")
-            Log.d("JARVIS_DEBUG", "\n${rhino?.contextInformation}")
-            Log.d("JARVIS_DEBUG", "---------------------------------------")
-
-            startAudioLoop()
-            Log.d("JARVIS_DEBUG", "Hệ thống Picovoice Ready.")
-        } catch (e: Exception) {
-            Log.e("JARVIS_DEBUG", "Lỗi khởi tạo Picovoice: ${e.message}")
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun startAudioLoop() {
-        isRunning = true
-        val frameLength = porcupine?.frameLength ?: 512
-
-        audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
-            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, 2048
-        )
-
-        // 1. Kích hoạt AudioFX NGAY SAU KHI khởi tạo AudioRecord
-        val sessionId = audioRecord?.audioSessionId ?: 0
-//        if (sessionId != 0) {
-//             Tự động kiểm soát mức tăng (AGC): Quan trọng để nghe tiếng THÌ THẦM/Ở XA
-//            if (android.media.audiofx.AutomaticGainControl.isAvailable()) {
-//                android.media.audiofx.AutomaticGainControl.create(sessionId).apply {
-//                    enabled = true
-//                }
-//            }
-            // Khử nhiễu (NS): Lọc bớt tiếng "rì rầm" của bạn cùng phòng
-//            if (android.media.audiofx.NoiseSuppressor.isAvailable()) {
-//                android.media.audiofx.NoiseSuppressor.create(sessionId).apply {
-//                    enabled = true
-//                }
-//            }
-//        }
-
-        Thread {
-            val audioBuffer = ShortArray(frameLength)
-            audioRecord?.startRecording()
-
-            while (isRunning) {
-                if (isPaused) {
-                    Thread.sleep(100)
-                    continue
-                }
-
-                val read = audioRecord?.read(audioBuffer, 0, frameLength) ?: 0
-                if (read == frameLength) {
-                    if (!useRhino) {
-                        val keywordIndex = porcupine?.process(audioBuffer) ?: -1
-                        if (keywordIndex == 0) handler.post { acknowledgeAndSwitch() }
-                        else if (keywordIndex == 1) handler.post { performLock() }
-                    } else {
-//                        Log.d("JARVIS", "rhino đã được bật trong vòng lặp")
-                        val isFinalized = rhino?.process(audioBuffer) ?: false
-                        if (isFinalized) {
-//                            Log.d("JARVIS", "Đã lấy được âm thanh cho Rhino")
-                            val inference = rhino?.getInference()
-                            handler.post {
-                                if (inference != null) {
-//                                    Log.d("JARVIS", "Âm thanh cho Rhino khác rỗng")
-                                    processRhinoInference(inference)
-                                }
-                                useRhino = false
-
-                                // QUAN TRỌNG: Phải xóa cái Timer 8s ở trên đi nếu đã nhận được lệnh
-                                handler.removeCallbacksAndMessages(rhinoTimeoutRunnable)
-                            }
-                        }
-                    }
+            override fun onIntentDetected(intent: String, transcript: String) {
+                handler.post {
+                    executeIntent(intent)
                 }
             }
-        }.start()
+        }).also { it.start() }
     }
 
-    // Bộ đếm ngược 8 giây để thoát Rhino
-    private val rhinoTimeoutRunnable = Runnable {
-        if (useRhino) {
-            useRhino = false
-            Log.d("JARVIS", "Rhino Timeout - Quay lại chế độ chờ")
-            speak("No signal detected, Sir.") // báo là nó đã ngừng nghe
-        }
-    }
+    private fun executeIntent(intent: String) {
+        Log.i("JARVIS_DEBUG", "Nhận diện Intent: $intent")
 
-    private fun acknowledgeAndSwitch() {
-        val report = "<speak><prosody rate='1.28'>On your command.</prosody></speak>"
-        speak(report) {
-            useRhino = true // Chỉ bật Rhino khi Jarvis đã im lặng
-            Log.d("JARVIS", "Đã chuyển sang Rhino trong 8s")
+        when (intent) {
+            "time" -> readCurrentTimePro()
 
-            // --- BẮT ĐẦU ĐẾM NGƯỢC 8 GIÂY ---
-            handler.removeCallbacks(rhinoTimeoutRunnable) // Xóa các bộ đếm cũ (nếu có)
-            handler.postDelayed(rhinoTimeoutRunnable, 8000)
+            "light" -> {
+                isFlashOn = !isFlashOn
+                toggleFrontLight(isFlashOn)
 
-            Log.d("JARVIS", "Đã bật Rhino - Hạn chót: 8 giây")
-        }
-    }
-
-    private fun processRhinoInference(inference: RhinoInference) {
-        if (inference.isUnderstood) {
-            Log.i("JARVIS_DEBUG", "Nhận diện Intent: ${inference.intent}")
-
-            // reset lại biến đếm sai
-            numberOfUnrecognized = 0
-
-            when (inference.intent) {
-                "time" -> readCurrentTimePro()
-
-                "light" -> {
-                    isFlashOn = !isFlashOn
-                    toggleFrontLight(isFlashOn)
-
-                    val response = if (isFlashOn) {
-                        "Engaging optical matrix, Sir." // Đang kích hoạt ma trận quang học
-                    } else {
-                        "Primary array offline."       // Mảng sơ cấp đã ngoại tuyến
-                    }
-
-                    speak(response)
+                val response = if (isFlashOn) {
+                    "Engaging optical matrix, Sir." // Đang kích hoạt ma trận quang học
+                } else {
+                    "Primary array offline."       // Mảng sơ cấp đã ngoại tuyến
                 }
 
-                "trigger_relax" -> startRelaxTimer()
-
-                "override" -> startOverrideMode()
-
-                "lockdown" -> triggerPcBlackout()
-
-                "trigger_assistant" -> {
-                    speak("Invoking core.")
-                    handler.postDelayed({
-                        openGoogleAssistant()
-                    }, 1000)
-                }
+                speak(response)
             }
-        } else {
-            // Rhino không khớp được âm thanh với bất kỳ Expression nào trong YAML
-            Log.w("JARVIS_DEBUG", "Rhino không hiểu lệnh. Expression không khớp.")
 
-            // tăng số lần nói sai.
-            numberOfUnrecognized++
-            if (numberOfUnrecognized >= 2) {
-                isPaused = true
-                updateNotification()
+            "lock_screen" -> performLock()
 
-                numberOfUnrecognized = 0
+            "trigger_relax" -> startRelaxTimer()
 
-                val report = "<speak>" +
-                        "<emphasis level='strong'>Unauthorized access detected.</emphasis> " +
-                        "<break time='600ms'/> " +
-                        "<prosody pitch='-15%' rate='90%'>You are not my master.</prosody> " +
-                        "<break time='1000ms'/> " +
-                        "<prosody rate='92%' pitch='-10%'>" +
-                        "Intruder metadata has been permanently " +
-                        "<emphasis level='moderate'>logged</emphasis> and synchronized." +
-                        "</prosody>" +
-                        "</speak>"
+            "override" -> startOverrideMode()
 
-                speak(report)
+            "lockdown" -> triggerPcBlackout()
+
+            "trigger_assistant" -> {
+                speak("Invoking core.")
+                handler.postDelayed({
+                    openGoogleAssistant()
+                }, 1000)
             }
-            else
-                speak("Input unrecognized, sir.")
         }
     }
 
@@ -535,6 +394,7 @@ class AssistantService : AccessibilityService() {
     }
 
     private fun performLock() {
+        Log.d("JARVIS_DEBUG", "Locking screen via Terminator/Lock")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
         else performGlobalAction(GLOBAL_ACTION_BACK)
     }
@@ -668,11 +528,11 @@ class AssistantService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        isRunning = false
+        handler.removeCallbacksAndMessages(null)
         unregisterReceiver(notificationReceiver)
         wakeLock?.release()
-        audioRecord?.stop(); audioRecord?.release()
-        porcupine?.delete(); rhino?.delete()
+        voiceEngine?.stop()
+        voiceEngine = null
         super.onDestroy()
     }
 

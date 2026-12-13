@@ -1,5 +1,3 @@
-import java.util.Properties
-
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -9,11 +7,10 @@ android {
     namespace = "com.example.trolyao"
     compileSdk = 35
 
-    // --- CẤU HÌNH ĐỂ PICOVOICE ĐỌC MODEL NHANH NHẤT ---
+    // --- CẤU HÌNH ĐỂ SHERPA-ONNX ĐỌC MODEL TRỰC TIẾP KHÔNG GIẢI NÉN ---
     @Suppress("UnstableApiUsage")
     androidResources {
-        // Rhino dùng .rhn, Porcupine dùng .ppn. Không nén để máy map thẳng vào memory.
-        noCompress.addAll(listOf("rhn", "ppn", "txt"))
+        noCompress.addAll(listOf("onnx", "txt", "vocab"))
     }
 
     defaultConfig {
@@ -25,16 +22,9 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        // ĐỌC KEY PICOVOICE TỪ local.properties
-        val properties = Properties()
-        val localPropertiesFile = project.rootProject.file("local.properties")
-        if (localPropertiesFile.exists()) {
-            properties.load(localPropertiesFile.inputStream())
+        ndk {
+            abiFilters.add("arm64-v8a")
         }
-
-        // Lấy key PICOVOICE_ACCESS_KEY để gán vào BuildConfig
-        val pivoKey = properties.getProperty("PICOVOICE_ACCESS_KEY") ?: ""
-        buildConfigField("String", "SECRET_KEY", "\"$pivoKey\"")
     }
 
     buildTypes {
@@ -69,10 +59,8 @@ dependencies {
     implementation(libs.androidx.activity)
     implementation(libs.androidx.constraintlayout)
 
-    // --- PICOVOICE ENGINES (BỘ NÃO MỚI) ---
-    // CẬP NHẬT LÊN 4.0.0 ĐỂ KHỚP VỚI FILE .RHN
-    implementation("ai.picovoice:porcupine-android:4.0.0")
-    implementation("ai.picovoice:rhino-android:4.0.1")
+    // --- SHERPA-ONNX (SILERO VAD + MOONSHINE TINY) ---
+    implementation(files("libs/sherpa-onnx-1.12.20.aar"))
 
     // --- AUDIO & UTILS ---
     implementation("androidx.media:media:1.7.0")

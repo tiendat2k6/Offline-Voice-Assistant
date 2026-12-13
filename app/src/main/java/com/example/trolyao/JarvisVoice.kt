@@ -20,6 +20,13 @@ object JarvisVoice {
 
     private var engVoice: Voice? = null
     private var vieVoice: Voice? = null
+    @Volatile
+    private var lastSpeakEndMs: Long = 0L
+
+    fun isSpeakingOrCoolingDown(cooldownMs: Long = 200L): Boolean {
+        if (tts?.isSpeaking == true) return true
+        return System.currentTimeMillis() - lastSpeakEndMs < cooldownMs
+    }
 
     // Hàm khởi tạo giọng nói:
     fun init(context: Context, onResult: (Boolean) -> Unit) {
@@ -69,9 +76,13 @@ object JarvisVoice {
 
             setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceID: String?) {}
-                override fun onError(utteranceID: String?) {ttsCallbacks.remove(utteranceID)}
+                override fun onError(utteranceID: String?) {
+                    lastSpeakEndMs = System.currentTimeMillis()
+                    ttsCallbacks.remove(utteranceID)
+                }
 
                 override fun onDone(utteranceId: String?) {
+                    lastSpeakEndMs = System.currentTimeMillis()
                     // Tìm hành động gắn với ID này
                     val action = ttsCallbacks.remove(utteranceId)
                     // thực thi hành động trên main thread

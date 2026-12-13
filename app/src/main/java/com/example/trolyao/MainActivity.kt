@@ -11,7 +11,8 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.widget.TextView
 import android.provider.Settings
 import android.widget.Button
@@ -30,6 +31,21 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 
 class MainActivity : AppCompatActivity() {
+
+    private lateinit var txtStatus: TextView
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val statusPollRunnable = object : Runnable {
+        override fun run() {
+            val d = SherpaVoiceEngine.DebugState
+            val vadText = if (d.vadActive) "SPEECH" else "SILENCE"
+            txtStatus.text = buildString {
+                append("ENGINE: ${d.engineStatus}\n")
+                append("MIC RMS: ${"%.4f".format(d.rms)} | GAIN: ${"%.1fx".format(d.gain)} | VAD: $vadText\n")
+                append("HEARD: \"${d.lastTranscript}\" -> ${d.lastOutcome}")
+            }
+            uiHandler.postDelayed(this, 150)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,11 +71,12 @@ class MainActivity : AppCompatActivity() {
             letterSpacing = 0.2f
         }
 
-        val txtStatus = TextView(this).apply {
-            text = "STATUS: WAITING FOR PERMISSIONS..."
-            setTextColor(Color.parseColor("#455A64")) // màu xám lạnh
+        txtStatus = TextView(this).apply {
+            text = "STATUS: WAITING FOR SERVICE..."
+            setTextColor(Color.parseColor("#80DEEA"))
             textSize = 12f
-            setPadding(0, 10, 0, 80)
+            gravity = Gravity.CENTER
+            setPadding(0, 16, 0, 60)
             typeface = Typeface.MONOSPACE
         }
 
@@ -106,6 +123,16 @@ class MainActivity : AppCompatActivity() {
         supportActionBar?.hide()
 
         checkAllPermissions()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        uiHandler.post(statusPollRunnable)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        uiHandler.removeCallbacks(statusPollRunnable)
     }
 
 
