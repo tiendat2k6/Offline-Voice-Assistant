@@ -26,6 +26,7 @@ import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -36,6 +37,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -61,14 +64,14 @@ class VoiceSampleRecorderActivity : AppCompatActivity() {
     data class CommandPreset(val label: String, val suggestedPhrase: String, val targetCount: Int)
 
     private val presets = mutableListOf(
-        CommandPreset("lockdown", "Jarvis phong tỏa", 25),
-        CommandPreset("lock_screen", "Jarvis ngủ đông", 25),
-        CommandPreset("light", "Jarvis bật sáng", 20),
-        CommandPreset("time", "Jarvis mấy giờ", 20),
-        CommandPreset("override", "Jarvis tập trung", 20),
-        CommandPreset("trigger_relax", "Jarvis giải lao", 20),
-        CommandPreset("trigger_assistant", "Jarvis trợ lý", 20),
-        CommandPreset("background", "Tạp âm phòng / nói thường", 5)
+        CommandPreset("lockdown", "Đóng băng hệ thống (hoặc câu bạn chọn)", 25),
+        CommandPreset("lock_screen", "Chế độ ngủ đông (hoặc Tắt màn hình đi)", 25),
+        CommandPreset("light", "Bật công tắc đèn (hoặc Chế độ chiếu sáng)", 20),
+        CommandPreset("time", "Kiểm tra đồng hồ (hoặc Bây giờ mấy giờ rồi)", 20),
+        CommandPreset("override", "Bật chế độ tập trung", 20),
+        CommandPreset("trigger_relax", "Chế độ giải lao", 20),
+        CommandPreset("trigger_assistant", "Mở trợ lý Google", 20),
+        CommandPreset("background", "Tạp âm phòng / nói chuyện bình thường", 5)
     )
 
     private var selectedIndex = 0
@@ -152,7 +155,7 @@ class VoiceSampleRecorderActivity : AppCompatActivity() {
         }
 
         val sub = TextView(this).apply {
-            text = "Thu trên OPPO mic (16kHz PCM) — nói gần, xa 2-3m và nói khẽ."
+            text = "Thu trên mic OPPO (16kHz PCM) — bạn đọc câu nào cho mỗi lệnh cũng được, nhớ nói cả gần, xa 2-3m và nói nhỏ."
             setTextColor(Color.parseColor("#90A4AE"))
             textSize = 12f
             setPadding(0, 8, 0, 24)
@@ -246,14 +249,18 @@ class VoiceSampleRecorderActivity : AppCompatActivity() {
         val btnAddLabel = createButton("+ THÊM NHÃN MỚI", "#B388FF", "#160D26").apply {
             setOnClickListener { showAddLabelDialog() }
         }
+        val btnSyncWifi = createButton("GỬI WI-FI SANG PC", "#69F0AE", "#092115").apply {
+            setOnClickListener { showWifiSyncDialog() }
+        }
+        utilRow.addView(btnAddLabel, halfParams)
+        utilRow.addView(btnSyncWifi, halfParams)
+
         val btnClose = createButton("QUAY LẠI", "#78909C", "#0F1417").apply {
             setOnClickListener { finish() }
         }
-        utilRow.addView(btnAddLabel, halfParams)
-        utilRow.addView(btnClose, halfParams)
 
         val txtPathHint = TextView(this).apply {
-            text = "Lưu tại: ${datasetRoot.absolutePath}\nKéo về PC: .\\trainer\\pull_dataset.ps1"
+            text = "Lưu tại: ${datasetRoot.absolutePath}\nKhông có dây cáp? Chạy receive_server.py trên PC rồi bấm GỬI WI-FI."
             setTextColor(Color.parseColor("#607D8B"))
             textSize = 11f
             typeface = Typeface.MONOSPACE
@@ -275,11 +282,16 @@ class VoiceSampleRecorderActivity : AppCompatActivity() {
         root.addView(btnToggleContinuous, btnParams)
         root.addView(actionRow)
         root.addView(utilRow)
+        root.addView(btnClose, btnParams)
         root.addView(txtPathHint)
 
-        setContentView(root)
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#05080C"))
+            addView(root)
+        }
+        setContentView(scroll)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowInsetsControllerCompat(window, root).let { controller ->
+        WindowInsetsControllerCompat(window, scroll).let { controller ->
             controller.hide(WindowInsetsCompat.Type.statusBars())
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -318,11 +330,12 @@ class VoiceSampleRecorderActivity : AppCompatActivity() {
     }
 
     private fun refreshSelectionUi() {
-        presets.forEachIndexed { idx, preset ->
-            val count = countFilesFor(preset.label)
+        presets.forEachIndexed { idx, _ ->
+            val label = presets[idx].label
+            val count = countFilesFor(label)
             val btn = chipButtons[idx]
             val selected = idx == selectedIndex
-            btn.text = "${preset.label} ($count)"
+            btn.text = "$label ($count)"
             val strokeColor = if (selected) "#00FFFF" else "#37474F"
             val fillColor = if (selected) "#0C2D36" else "#10161D"
             btn.setTextColor(Color.parseColor(if (selected) "#00FFFF" else "#B0BEC5"))
@@ -335,7 +348,7 @@ class VoiceSampleRecorderActivity : AppCompatActivity() {
 
         val current = presets[selectedIndex]
         val count = countFilesFor(current.label)
-        txtSelectedHint.text = "Lệnh: ${current.label} — \"${current.suggestedPhrase}\" ($count/${current.targetCount})"
+        txtSelectedHint.text = "Nhãn: ${current.label} — ${current.suggestedPhrase} ($count/${current.targetCount})"
         btnPlayLast.isEnabled = lastSavedFile?.exists() == true
         btnDeleteLast.isEnabled = lastSavedFile?.exists() == true
     }
@@ -612,6 +625,78 @@ class VoiceSampleRecorderActivity : AppCompatActivity() {
             }
             .setNegativeButton("Hủy", null)
             .show()
+    }
+
+    private fun showWifiSyncDialog() {
+        val prefs = getSharedPreferences("jarvis_recorder_prefs", MODE_PRIVATE)
+        val input = EditText(this).apply {
+            hint = "VD: 192.168.1.10:5050"
+            setText(prefs.getString("pc_sync_host", "192.168.1.10:5050"))
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Gửi toàn bộ mẫu .wav sang Laptop (Wi-Fi)")
+            .setMessage("Chạy `python trainer/receive_server.py` trên Laptop chung Wi-Fi, rồi nhập IP:PORT hiển thị trên màn hình Laptop:")
+            .setView(input)
+            .setPositiveButton("Gửi ngay") { _, _ ->
+                val host = input.text.toString().trim().removePrefix("http://").removeSuffix("/")
+                if (host.isEmpty()) return@setPositiveButton
+                prefs.edit().putString("pc_sync_host", host).apply()
+                uploadAllSamplesToPc(host)
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
+    }
+
+    private fun uploadAllSamplesToPc(host: String) {
+        val wavFiles = mutableListOf<Pair<String, File>>()
+        datasetRoot.listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+            dir.listFiles { f -> f.isFile && f.extension.equals("wav", ignoreCase = true) }
+                ?.forEach { wav -> wavFiles.add(dir.name to wav) }
+        }
+        if (wavFiles.isEmpty()) {
+            txtStatus.text = "Chưa có file .wav nào để gửi."
+            return
+        }
+
+        txtStatus.text = "Đang gửi ${wavFiles.size} file sang $host..."
+        Thread {
+            var uploaded = 0
+            var failed = 0
+            var lastErr = ""
+            for ((label, file) in wavFiles) {
+                try {
+                    val conn = (URL("http://$host/upload/$label/${file.name}").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = 5000
+                        readTimeout = 10000
+                        setRequestProperty("Content-Type", "audio/wav")
+                    }
+                    file.inputStream().use { input ->
+                        conn.outputStream.use { output -> input.copyTo(output) }
+                    }
+                    if (conn.responseCode in 200..299) {
+                        uploaded++
+                    } else {
+                        failed++
+                        lastErr = "HTTP ${conn.responseCode}"
+                    }
+                    conn.disconnect()
+                } catch (e: Exception) {
+                    failed++
+                    lastErr = e.message ?: "Lỗi kết nối"
+                }
+            }
+            uiHandler.post {
+                txtStatus.text = if (failed == 0) {
+                    "Đã gửi xong $uploaded/${wavFiles.size} file sang PC!"
+                } else {
+                    "Gửi $uploaded thành công, $failed lỗi ($lastErr)"
+                }
+            }
+        }.start()
     }
 
     private fun createButton(label: String, strokeHex: String, fillHex: String): Button {

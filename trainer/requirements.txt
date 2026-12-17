@@ -1,0 +1,8 @@
+numpy>=1.26.0
+onnxruntime>=1.19.0
+torch>=2.4.0
+onnx>=1.17.0
+onnxscript>=0.1.0
+scipy>=1.13.0
+edge-tts>=6.1.12
+miniaudio>=1.61

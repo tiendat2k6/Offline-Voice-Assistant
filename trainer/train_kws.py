@@ -1,0 +1,624 @@
+"""Custom multi-class KWS trainer built on frozen openWakeWord Google Speech Embeddings."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import random
+import shutil
+import subprocess
+import sys
+import urllib.request
+import wave
+from pathlib import Path
+
+import miniaudio
+import numpy as np
+import onnxruntime as ort
+from scipy import signal
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+
+SAMPLE_RATE = 16000
+WINDOW_SAMPLES = 32480  # 2.03s -> 200 mel frames -> exactly 16 embedding steps of 96 dims
+MEL_CONTEXT_FRAMES = 76
+MEL_STEP_FRAMES = 8
+EMB_SEQ_LEN = 16
+EMB_DIM = 96
+
+ROOT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = ROOT_DIR.parent
+MODELS_CACHE_DIR = ROOT_DIR / "models_cache"
+DEFAULT_DATA_DIR = ROOT_DIR / "data"
+DEFAULT_EXPORT_DIR = ROOT_DIR / "export"
+DEFAULT_ANDROID_ASSETS_DIR = REPO_ROOT / "app" / "src" / "main" / "assets" / "kws"
+
+OWW_RELEASE_BASE = "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1"
+BACKBONE_FILES = ("melspectrogram.onnx", "embedding_model.onnx")
+
+NEGATIVE_TTS_PHRASES: list[tuple[str, str]] = [
+    # Casual Vietnamese speech & YouTube-like chatter
+    ("vi-VN-HoaiMyNeural", "Hôm nay trời mát quá, mình ra ngoài làm ly cà phê nhé."),
+    ("vi-VN-NamMinhNeural", "Đợi chút xíu để tôi kiểm tra lại cái file này đã rồi gửi qua cho."),
+    ("vi-VN-HoaiMyNeural", "Mọi người nhớ bấm đăng ký kênh và bật thông báo để xem video mới."),
+    ("vi-VN-NamMinhNeural", "Mấy giờ rồi nhỉ, chắc tầm hai giờ chiều mình họp tiếp."),
+    ("vi-VN-HoaiMyNeural", "Tắt bớt đèn đi cho đỡ chói mắt, tối rồi đi ngủ thôi."),
+    ("vi-VN-NamMinhNeural", "Cái điện thoại này pin trâu thật sự, dùng cả ngày không hết."),
+    ("vi-VN-HoaiMyNeural", "Tập trung làm nốt phần báo cáo xong rồi mình nghỉ giải lao một lát."),
+    ("vi-VN-NamMinhNeural", "Ngoài đường hôm nay kẹt xe kinh khủng, đi mãi mới về tới nhà."),
+    ("vi-VN-HoaiMyNeural", "Anh mở giúp em cửa sổ với, trong phòng hơi bí."),
+    ("vi-VN-NamMinhNeural", "Trợ lý ảo bây giờ nghe tiếng Việt cũng khôn hơn trước nhiều rồi."),
+    # Hard confuser fragments (isolated keywords without full command context)
+    ("vi-VN-NamMinhNeural", "hệ thống"),
+    ("vi-VN-HoaiMyNeural", "màn hình"),
+    ("vi-VN-NamMinhNeural", "đồng hồ"),
+    ("vi-VN-NamMinhNeural", "chiếu sáng"),
+    ("vi-VN-HoaiMyNeural", "ngủ đông"),
+    ("vi-VN-NamMinhNeural", "đóng băng"),
+    ("vi-VN-HoaiMyNeural", "phong tỏa"),
+    ("vi-VN-NamMinhNeural", "tập trung"),
+    ("vi-VN-HoaiMyNeural", "giải lao"),
+    ("vi-VN-NamMinhNeural", "chế độ"),
+    ("vi-VN-HoaiMyNeural", "bật đèn"),
+    ("vi-VN-NamMinhNeural", "khóa máy"),
+    # Casual English chatter & media phrases
+    ("en-US-GuyNeural", "Welcome back to the channel, today we are testing a new setup."),
+    ("en-US-JennyNeural", "Please wait a second while the system updates and restarts."),
+    ("en-US-GuyNeural", "What time is it right now? Let me check my phone."),
+    ("en-US-JennyNeural", "Turn off the lights before going to sleep tonight."),
+    ("en-US-GuyNeural", "Focus on the main task and take a short break later."),
+    ("en-US-JennyNeural", "Okay Google, what is the weather forecast for tomorrow?"),
+]
+
+
+class KwsCommandHead(nn.Module):
+    """Lightweight GRU + Mean/Last pooled multi-class classifier over [B, 16, 96] embeddings."""
+
+    def __init__(self, num_classes: int, hidden_dim: int = 96):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.norm = nn.LayerNorm(EMB_DIM)
+        self.proj = nn.Sequential(
+            nn.Linear(EMB_DIM, hidden_dim),
+            nn.GELU(),
+        )
+        self.gru = nn.GRU(hidden_dim, hidden_dim, num_layers=1, batch_first=True)
+        self.head = nn.Sequential(
+            nn.Dropout(0.25),
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(0.20),
+            nn.Linear(hidden_dim, num_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.proj(self.norm(x))
+        h0 = torch.zeros(1, x.size(0), self.hidden_dim, dtype=x.dtype, device=x.device)
+        seq_out, _ = self.gru(h, h0)
+        last_step = seq_out[:, -1, :]
+        mean_pool = seq_out.mean(dim=1)
+        logits = self.head(torch.cat([last_step, mean_pool], dim=-1))
+        return torch.softmax(logits, dim=-1)
+
+
+def ensure_backbones() -> tuple[Path, Path]:
+    MODELS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+    for name in BACKBONE_FILES:
+        target = MODELS_CACHE_DIR / name
+        if not target.exists():
+            url = f"{OWW_RELEASE_BASE}/{name}"
+            print(f"Downloading {name} from {url} ...")
+            urllib.request.urlretrieve(url, target)
+        paths.append(target)
+    return paths[0], paths[1]
+
+
+def load_wav_pcm16_scale(path: Path) -> np.ndarray:
+    with wave.open(str(path), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        rate = wf.getframerate()
+        frames = wf.readframes(wf.getnframes())
+
+    if sampwidth != 2:
+        raise ValueError(f"Unsupported sample width {sampwidth} in {path}; expected 16-bit PCM.")
+
+    audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32)
+    if channels > 1:
+        audio = audio.reshape(-1, channels).mean(axis=1)
+    if rate != SAMPLE_RATE and len(audio) > 0:
+        gcd = math.gcd(SAMPLE_RATE, rate)
+        audio = signal.resample_poly(audio, SAMPLE_RATE // gcd, rate // gcd).astype(np.float32)
+    return np.clip(audio, -32768.0, 32767.0)
+
+
+def save_wav_pcm16_scale(path: Path, audio_float_int16_scale: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pcm = np.clip(np.round(audio_float_int16_scale), -32768, 32767).astype(np.int16)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(pcm.tobytes())
+
+
+async def _synthesize_one_tts(voice: str, text: str, out_wav: Path) -> None:
+    import edge_tts
+
+    communicate = edge_tts.Communicate(text=text, voice=voice)
+    mp3_chunks: list[bytes] = []
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            mp3_chunks.append(chunk["data"])
+    mp3_bytes = b"".join(mp3_chunks)
+    if not mp3_bytes:
+        return
+    decoded = miniaudio.decode(
+        mp3_bytes,
+        output_format=miniaudio.SampleFormat.SIGNED16,
+        nchannels=1,
+        sample_rate=SAMPLE_RATE,
+    )
+    samples = np.frombuffer(decoded.samples, dtype=np.int16).astype(np.float32)
+    save_wav_pcm16_scale(out_wav, samples)
+
+
+def _synthesize_windows_sapi(phrases: list[tuple[str, str]], cache_dir: Path) -> None:
+    if sys.platform != "win32":
+        return
+    print("Falling back to offline Windows SAPI speech synthesizer for negative clips...")
+    lines = [
+        "Add-Type -AssemblyName System.Speech",
+        "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer",
+        "$synth.Rate = 0",
+    ]
+    for idx, (_, text) in enumerate(phrases):
+        out_wav = cache_dir / f"sapi_neg_{idx:03d}.wav"
+        if out_wav.exists():
+            continue
+        safe_text = text.replace("'", "''")
+        safe_path = str(out_wav).replace("'", "''")
+        lines.append(f"$synth.SetOutputToWaveFile('{safe_path}')")
+        lines.append(f"$synth.Speak('{safe_text}')")
+    lines.append("$synth.SetOutputToDefaultAudioDevice()")
+    lines.append("$synth.Dispose()")
+
+    script = "; ".join(lines)
+    subprocess.run(
+        ["powershell", "-NoProfile", "-Command", script],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def generate_tts_negatives(cache_dir: Path) -> list[np.ndarray]:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_edge = sorted(cache_dir.glob("tts_neg_*.wav"))
+    cached_sapi = sorted(cache_dir.glob("sapi_neg_*.wav"))
+    if len(cached_edge) >= len(NEGATIVE_TTS_PHRASES):
+        return [load_wav_pcm16_scale(p) for p in cached_edge]
+    if len(cached_sapi) >= len(NEGATIVE_TTS_PHRASES) // 2:
+        return [load_wav_pcm16_scale(p) for p in cached_sapi]
+
+    print(f"Generating {len(NEGATIVE_TTS_PHRASES)} synthetic negative speech clips...")
+    edge_failed_count = 0
+
+    async def _run_all():
+        nonlocal edge_failed_count
+        for idx, (voice, text) in enumerate(NEGATIVE_TTS_PHRASES):
+            out_wav = cache_dir / f"tts_neg_{idx:03d}.wav"
+            if out_wav.exists():
+                continue
+            try:
+                await _synthesize_one_tts(voice, text, out_wav)
+            except Exception as exc:
+                edge_failed_count += 1
+                if edge_failed_count == 1:
+                    print(f"  [warn] edge-tts unavailable ({exc}); switching to local fallback.")
+                if edge_failed_count >= 2:
+                    break
+
+    asyncio.run(_run_all())
+    edge_files = sorted(cache_dir.glob("tts_neg_*.wav"))
+    if len(edge_files) >= 4:
+        return [load_wav_pcm16_scale(p) for p in edge_files]
+
+    _synthesize_windows_sapi(NEGATIVE_TTS_PHRASES, cache_dir)
+    sapi_files = sorted(cache_dir.glob("sapi_neg_*.wav"))
+    return [load_wav_pcm16_scale(p) for p in (edge_files + sapi_files)]
+
+
+def trim_silence(audio: np.ndarray, margin_samples: int = 1600) -> np.ndarray:
+    if len(audio) <= SAMPLE_RATE // 4:
+        return audio
+    peak = np.max(np.abs(audio))
+    if peak < 20.0:
+        return audio
+    thresh = max(peak * 0.06, 25.0)
+    active = np.where(np.abs(audio) > thresh)[0]
+    if len(active) == 0:
+        return audio
+    start = max(0, int(active[0]) - margin_samples)
+    end = min(len(audio), int(active[-1]) + margin_samples)
+    return audio[start:end]
+
+
+def place_in_window(clip: np.ndarray, rng: random.Random, tail_padding_range: tuple[int, int]) -> np.ndarray:
+    win = np.zeros(WINDOW_SAMPLES, dtype=np.float32)
+    if len(clip) > WINDOW_SAMPLES:
+        clip = clip[-WINDOW_SAMPLES:]
+    max_tail = min(tail_padding_range[1], WINDOW_SAMPLES - len(clip))
+    min_tail = min(tail_padding_range[0], max_tail)
+    tail_pad = rng.randint(max(0, min_tail), max(0, max_tail))
+    end_idx = WINDOW_SAMPLES - tail_pad
+    start_idx = max(0, end_idx - len(clip))
+    win[start_idx:end_idx] = clip[: end_idx - start_idx]
+    return win
+
+
+def augment_positive(
+    clip: np.ndarray,
+    noise_pool: list[np.ndarray],
+    rng: random.Random,
+    np_rng: np.random.Generator,
+) -> np.ndarray:
+    x = clip.copy()
+
+    # Mild speed/pitch warp (0.92x - 1.08x)
+    speed = rng.uniform(0.92, 1.08)
+    if len(x) > 400 and abs(speed - 1.0) > 0.01:
+        new_len = max(400, int(len(x) / speed))
+        old_grid = np.linspace(0.0, 1.0, len(x), endpoint=False)
+        new_grid = np.linspace(0.0, 1.0, new_len, endpoint=False)
+        x = np.interp(new_grid, old_grid, x).astype(np.float32)
+
+    # Simulate close, normal, far-field, and whispered volume levels
+    gain = rng.choice([rng.uniform(0.18, 0.45), rng.uniform(0.50, 1.0), rng.uniform(1.0, 1.45)])
+    x = x * gain
+
+    window = place_in_window(x, rng, tail_padding_range=(0, int(0.45 * SAMPLE_RATE)))
+
+    # Mix real room noise or synthetic pink-like room floor at varied SNR (5dB - 24dB)
+    speech_rms = float(np.sqrt(np.mean(x**2)) + 1e-6)
+    if noise_pool and rng.random() < 0.85:
+        bg_src = rng.choice(noise_pool)
+        if len(bg_src) >= WINDOW_SAMPLES:
+            off = rng.randint(0, len(bg_src) - WINDOW_SAMPLES)
+            noise = bg_src[off : off + WINDOW_SAMPLES].copy()
+        else:
+            reps = (WINDOW_SAMPLES // len(bg_src)) + 1
+            noise = np.tile(bg_src, reps)[:WINDOW_SAMPLES]
+    else:
+        white = np_rng.normal(0.0, 1.0, size=WINDOW_SAMPLES).astype(np.float32)
+        noise = np.convolve(white, np.array([0.5, 0.35, 0.15], dtype=np.float32), mode="same")
+
+    noise_rms = float(np.sqrt(np.mean(noise**2)) + 1e-6)
+    snr_db = rng.uniform(5.0, 24.0)
+    target_noise_rms = speech_rms / (10.0 ** (snr_db / 20.0))
+    window = window + noise * (target_noise_rms / noise_rms)
+    return np.clip(window, -32768.0, 32767.0).astype(np.float32)
+
+
+class BackboneExtractor:
+    """Runs melspectrogram.onnx + embedding_model.onnx identically to Android streaming inference."""
+
+    def __init__(self, mel_path: Path, emb_path: Path):
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 4
+        self.mel_sess = ort.InferenceSession(str(mel_path), opts, providers=["CPUExecutionProvider"])
+        self.emb_sess = ort.InferenceSession(str(emb_path), opts, providers=["CPUExecutionProvider"])
+        self.mel_in = self.mel_sess.get_inputs()[0].name
+        self.emb_in = self.emb_sess.get_inputs()[0].name
+
+    def extract_batch(self, audio_windows: np.ndarray) -> np.ndarray:
+        """Converts [N, 32480] float32 (int16 range) -> [N, 16, 96] embeddings."""
+        n = audio_windows.shape[0]
+        if n == 0:
+            return np.zeros((0, EMB_SEQ_LEN, EMB_DIM), dtype=np.float32)
+
+        all_embeddings = np.zeros((n, EMB_SEQ_LEN, EMB_DIM), dtype=np.float32)
+        batch_size = 32
+        for start in range(0, n, batch_size):
+            batch_audio = audio_windows[start : start + batch_size]
+            b = batch_audio.shape[0]
+            mel_out = self.mel_sess.run(None, {self.mel_in: batch_audio})[0]
+            # Handle [B, 1, T, 32] or [T, 1, ..., 32] consistently per item
+            if mel_out.ndim == 4 and mel_out.shape[0] == b:
+                mels = mel_out[:, 0, :, :] / 10.0 + 2.0
+            else:
+                mels = np.stack(
+                    [
+                        np.squeeze(self.mel_sess.run(None, {self.mel_in: batch_audio[i : i + 1]})[0])
+                        / 10.0
+                        + 2.0
+                        for i in range(b)
+                    ],
+                    axis=0,
+                )
+
+            # Slice 16 windows of [76, 32] with stride 8 across T=200 frames -> [b*16, 76, 32, 1]
+            emb_inputs = np.stack(
+                [
+                    mels[:, i * MEL_STEP_FRAMES : i * MEL_STEP_FRAMES + MEL_CONTEXT_FRAMES, :]
+                    for i in range(EMB_SEQ_LEN)
+                ],
+                axis=1,
+            ).reshape(b * EMB_SEQ_LEN, MEL_CONTEXT_FRAMES, 32, 1).astype(np.float32)
+
+            emb_out = self.emb_sess.run(None, {self.emb_in: emb_inputs})[0]
+            all_embeddings[start : start + b] = emb_out.reshape(b, EMB_SEQ_LEN, EMB_DIM)
+
+        return all_embeddings
+
+
+def slice_negative_windows(clips: list[np.ndarray], max_windows: int, rng: random.Random) -> list[np.ndarray]:
+    windows: list[np.ndarray] = []
+    for raw in clips:
+        if len(raw) < SAMPLE_RATE // 2:
+            continue
+        if len(raw) <= WINDOW_SAMPLES:
+            win = place_in_window(raw, rng, tail_padding_range=(0, SAMPLE_RATE))
+            windows.append(win)
+            continue
+        hop = SAMPLE_RATE // 2
+        for pos in range(0, len(raw) - WINDOW_SAMPLES + 1, hop):
+            windows.append(raw[pos : pos + WINDOW_SAMPLES].astype(np.float32))
+    rng.shuffle(windows)
+    return windows[:max_windows]
+
+
+def build_synthetic_noise_windows(count: int, np_rng: np.random.Generator) -> list[np.ndarray]:
+    out: list[np.ndarray] = []
+    for _ in range(count):
+        amp = float(np_rng.uniform(5.0, 600.0))
+        white = np_rng.normal(0.0, amp, size=WINDOW_SAMPLES).astype(np.float32)
+        out.append(np.clip(white, -32768.0, 32767.0))
+    return out
+
+
+def default_threshold_for(label: str) -> float:
+    if label == "lockdown":
+        return 0.92
+    if label == "lock_screen":
+        return 0.86
+    return 0.82
+
+
+def train_and_export(args: argparse.Namespace) -> None:
+    rng = random.Random(42)
+    np_rng = np.random.default_rng(42)
+    torch.manual_seed(42)
+
+    mel_path, emb_path = ensure_backbones()
+    extractor = BackboneExtractor(mel_path, emb_path)
+
+    data_dir = Path(args.data_dir)
+    if not data_dir.exists():
+        raise FileNotFoundError(f"Dataset directory not found: {data_dir}")
+
+    reserved = {"background", "negative", "negative_tts_cache"}
+    command_dirs = sorted(
+        d for d in data_dir.iterdir()
+        if d.is_dir() and d.name not in reserved and any(d.glob("*.wav"))
+    )
+    if not command_dirs:
+        raise RuntimeError(
+            f"No recorded command folders with .wav files found in {data_dir}. "
+            "Record commands in TroLyAo -> VOICE DATASET RECORDER first."
+        )
+
+    labels = ["background"] + [d.name for d in command_dirs]
+    print(f"Discovered {len(command_dirs)} command classes: {labels[1:]}")
+
+    # Load background & negative recordings
+    bg_clips: list[np.ndarray] = []
+    for folder_name in ("background", "negative"):
+        folder = data_dir / folder_name
+        if folder.exists():
+            for wav_path in sorted(folder.glob("*.wav")):
+                bg_clips.append(load_wav_pcm16_scale(wav_path))
+
+    tts_clips: list[np.ndarray] = []
+    if not args.skip_tts:
+        tts_clips = generate_tts_negatives(data_dir / "negative_tts_cache")
+
+    # Split source recordings BEFORE augmentation so validation clips are strictly unseen
+    train_windows: list[np.ndarray] = []
+    train_targets: list[int] = []
+    val_windows: list[np.ndarray] = []
+    val_targets: list[int] = []
+
+    aug_per_train_clip = args.aug_factor
+    for class_idx, cmd_dir in enumerate(command_dirs, start=1):
+        wavs = sorted(cmd_dir.glob("*.wav"))
+        clips = [trim_silence(load_wav_pcm16_scale(p)) for p in wavs]
+        rng.shuffle(clips)
+
+        if len(clips) >= 5:
+            val_count = max(1, int(round(len(clips) * 0.2)))
+            val_src = clips[:val_count]
+            train_src = clips[val_count:]
+        else:
+            train_src = clips
+            val_src = clips[:1]
+
+        print(f"  [{cmd_dir.name}] total={len(clips)} | train_src={len(train_src)} | val_src={len(val_src)}")
+
+        for clip in train_src:
+            train_windows.append(place_in_window(clip, rng, tail_padding_range=(0, int(0.30 * SAMPLE_RATE))))
+            train_targets.append(class_idx)
+            for _ in range(aug_per_train_clip):
+                train_windows.append(augment_positive(clip, bg_clips, rng, np_rng))
+                train_targets.append(class_idx)
+
+        for clip in val_src:
+            val_windows.append(place_in_window(clip, rng, tail_padding_range=(int(0.05 * SAMPLE_RATE), int(0.25 * SAMPLE_RATE))))
+            val_targets.append(class_idx)
+            for _ in range(3):
+                val_windows.append(augment_positive(clip, bg_clips, rng, np_rng))
+                val_targets.append(class_idx)
+
+    # Balance negative windows against total positive training samples
+    num_pos_train = len(train_windows)
+    target_neg_total = max(num_pos_train // max(1, len(command_dirs)) * 2, 160)
+    neg_pool = (
+        slice_negative_windows(bg_clips, max_windows=target_neg_total, rng=rng)
+        + slice_negative_windows(tts_clips, max_windows=target_neg_total, rng=rng)
+        + build_synthetic_noise_windows(max(40, target_neg_total // 4), np_rng)
+    )
+    # Also create partial/truncated positive chunks (first 40%) as hard negatives so partial syllables map to background
+    for cmd_dir in command_dirs:
+        for p in sorted(cmd_dir.glob("*.wav"))[:8]:
+            raw = trim_silence(load_wav_pcm16_scale(p))
+            if len(raw) > SAMPLE_RATE // 2:
+                partial = raw[: int(len(raw) * 0.40)]
+                neg_pool.append(place_in_window(partial, rng, tail_padding_range=(0, SAMPLE_RATE // 2)))
+
+    rng.shuffle(neg_pool)
+    neg_split = max(20, int(len(neg_pool) * 0.8))
+    for w in neg_pool[:neg_split]:
+        train_windows.append(w)
+        train_targets.append(0)
+    for w in neg_pool[neg_split:]:
+        val_windows.append(w)
+        val_targets.append(0)
+
+    print(f"Extracting embeddings: train={len(train_windows)} windows, val={len(val_windows)} windows...")
+    x_train = extractor.extract_batch(np.stack(train_windows, axis=0))
+    y_train = np.array(train_targets, dtype=np.int64)
+    x_val = extractor.extract_batch(np.stack(val_windows, axis=0))
+    y_val = np.array(val_targets, dtype=np.int64)
+
+    # Weight background slightly higher to penalize false alarms
+    counts = np.bincount(y_train, minlength=len(labels)).astype(np.float32)
+    weights = counts.sum() / np.maximum(counts, 1.0)
+    weights = weights / weights.mean()
+    weights[0] *= 1.35
+    class_weights = torch.tensor(weights, dtype=torch.float32)
+
+    train_loader = DataLoader(
+        TensorDataset(torch.from_numpy(x_train), torch.from_numpy(y_train)),
+        batch_size=32,
+        shuffle=True,
+    )
+
+    model = KwsCommandHead(num_classes=len(labels))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-2)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+
+    x_val_t = torch.from_numpy(x_val)
+    best_score = -1.0
+    best_state = {k: v.clone() for k, v in model.state_dict().items()}
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        total_loss = 0.0
+        for bx, by in train_loader:
+            optimizer.zero_grad()
+            probs = model(bx)
+            log_probs = torch.log(torch.clamp(probs, min=1e-7))
+            loss = nn.functional.nll_loss(log_probs, by, weight=class_weights)
+            loss.backward()
+            optimizer.step()
+            total_loss += float(loss.item()) * len(bx)
+        scheduler.step()
+
+        model.eval()
+        with torch.no_grad():
+            val_probs = model(x_val_t).numpy()
+            val_preds = np.argmax(val_probs, axis=1)
+            val_acc = float(np.mean(val_preds == y_val))
+            bg_mask = y_val == 0
+            bg_fp = float(np.mean(val_preds[bg_mask] != 0)) if np.any(bg_mask) else 0.0
+            score = val_acc - 0.5 * bg_fp
+            if score >= best_score:
+                best_score = score
+                best_state = {k: v.clone() for k, v in model.state_dict().items()}
+
+        if epoch == 1 or epoch % 5 == 0 or epoch == args.epochs:
+            print(
+                f"Epoch {epoch:02d}/{args.epochs} | loss={total_loss / len(x_train):.4f} "
+                f"| val_acc={val_acc * 100:.1f}% | bg_false_positive={bg_fp * 100:.1f}%"
+            )
+
+    model.load_state_dict(best_state)
+    model.eval()
+
+    with torch.no_grad():
+        val_probs = model(x_val_t).numpy()
+        val_preds = np.argmax(val_probs, axis=1)
+
+    print("\nValidation breakdown by class:")
+    for idx, name in enumerate(labels):
+        mask = y_val == idx
+        if np.any(mask):
+            acc = float(np.mean(val_preds[mask] == idx))
+            print(f"  {name:<20} acc={acc * 100:5.1f}% (n={int(mask.sum())})")
+
+    export_dir = Path(args.export_dir)
+    export_dir.mkdir(parents=True, exist_ok=True)
+    head_onnx_path = export_dir / "commands_head.onnx"
+    labels_json_path = export_dir / "labels.json"
+
+    dummy_input = torch.randn(1, EMB_SEQ_LEN, EMB_DIM, dtype=torch.float32)
+    torch.onnx.export(
+        model,
+        dummy_input,
+        str(head_onnx_path),
+        input_names=["embeddings"],
+        output_names=["probabilities"],
+        dynamic_axes={"embeddings": {0: "batch"}, "probabilities": {0: "batch"}},
+        opset_version=17,
+        dynamo=False,
+    )
+
+    # Verify ONNX output matches PyTorch output
+    ort_sess = ort.InferenceSession(str(head_onnx_path), providers=["CPUExecutionProvider"])
+    ort_out = ort_sess.run(None, {"embeddings": x_val[:4]})[0]
+    torch_out = model(torch.from_numpy(x_val[:4])).detach().numpy()
+    max_diff = float(np.max(np.abs(ort_out - torch_out)))
+    print(f"\nExported ONNX verified (max diff vs PyTorch = {max_diff:.2e}): {head_onnx_path}")
+
+    metadata = {
+        "sample_rate": SAMPLE_RATE,
+        "step_samples": 1280,
+        "mel_overlap_samples": 480,
+        "mel_context_frames": MEL_CONTEXT_FRAMES,
+        "mel_step_frames": MEL_STEP_FRAMES,
+        "embedding_seq_len": EMB_SEQ_LEN,
+        "embedding_dim": EMB_DIM,
+        "labels": labels,
+        "thresholds": {name: default_threshold_for(name) for name in labels if name != "background"},
+        "consecutive_hits": {name: (2 if name in ("lockdown", "lock_screen") else 1) for name in labels if name != "background"},
+    }
+    labels_json_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+
+    if not args.no_copy:
+        assets_dir = Path(args.android_assets_dir)
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(head_onnx_path, assets_dir / "commands_head.onnx")
+        shutil.copy2(labels_json_path, assets_dir / "labels.json")
+        shutil.copy2(mel_path, assets_dir / "melspectrogram.onnx")
+        shutil.copy2(emb_path, assets_dir / "embedding_model.onnx")
+        print(f"Copied 4 ONNX/config files into Android assets: {assets_dir}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Train custom multi-class KWS classifier on recorded audio.")
+    parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR), help="Directory containing <label>/*.wav")
+    parser.add_argument("--export-dir", default=str(DEFAULT_EXPORT_DIR), help="Output directory for ONNX & labels.json")
+    parser.add_argument("--android-assets-dir", default=str(DEFAULT_ANDROID_ASSETS_DIR), help="Android assets/kws dir")
+    parser.add_argument("--epochs", type=int, default=30, help="Training epochs")
+    parser.add_argument("--aug-factor", type=int, default=16, help="Augmented variants per training recording")
+    parser.add_argument("--skip-tts", action="store_true", help="Skip downloading/synthesizing edge-tts negatives")
+    parser.add_argument("--no-copy", action="store_true", help="Do not copy trained artifacts to Android assets")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    train_and_export(parse_args())
