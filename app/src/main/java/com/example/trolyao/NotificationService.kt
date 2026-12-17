@@ -102,6 +102,10 @@ class NotificationService : NotificationListenerService() {
     }
 
     private fun shouldSuppressForCallOrSilent(): Boolean {
+        if (NotificationMuteManager.isMuted()) {
+            Log.d("JARVIS_DEBUG", "Chặn đọc thông báo vì đang trong chế độ Im lặng 10 phút.")
+            return true
+        }
         val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         if (audioManager != null) {
             val mode = audioManager.mode

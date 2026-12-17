@@ -39,9 +39,15 @@ class MainActivity : AppCompatActivity() {
             val d = SherpaVoiceEngine.DebugState
             val vadText = if (d.vadActive) "SPEECH" else "SILENCE"
             val notifyOn = isNotificationListenerEnabled()
+            val muteRemaining = NotificationMuteManager.remainingSeconds()
+            val notifyStatus = when {
+                !notifyOn -> "OFF"
+                muteRemaining > 0 -> "MUTED (${muteRemaining / 60}m${"%02d".format(muteRemaining % 60)}s)"
+                else -> "ON"
+            }
             txtStatus.text = buildString {
                 append("ENGINE: ${d.engineStatus}\n")
-                append("NOTIFY: ${if (notifyOn) "ON" else "OFF"} | TTS: ${JarvisVoice.statusSummary()}\n")
+                append("NOTIFY: $notifyStatus | TTS: ${JarvisVoice.statusSummary()}\n")
                 append("MIC RMS: ${"%.4f".format(d.rms)} | GAIN: ${"%.1fx".format(d.gain)} | VAD: $vadText\n")
                 append("HEARD: \"${d.lastTranscript}\" -> ${d.lastOutcome}")
             }

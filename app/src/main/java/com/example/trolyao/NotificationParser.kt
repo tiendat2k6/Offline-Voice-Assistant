@@ -196,3 +196,25 @@ class NotificationDecisionTracker(
         return true
     }
 }
+
+object NotificationMuteManager {
+    @Volatile
+    private var muteUntilMs: Long = 0L
+
+    fun muteFor(durationMs: Long = 600_000L, nowMs: Long = System.currentTimeMillis()) {
+        muteUntilMs = nowMs + durationMs.coerceAtLeast(0L)
+    }
+
+    fun unmute() {
+        muteUntilMs = 0L
+    }
+
+    fun isMuted(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return nowMs < muteUntilMs
+    }
+
+    fun remainingSeconds(nowMs: Long = System.currentTimeMillis()): Long {
+        if (nowMs >= muteUntilMs) return 0L
+        return (muteUntilMs - nowMs + 999L) / 1000L
+    }
+}

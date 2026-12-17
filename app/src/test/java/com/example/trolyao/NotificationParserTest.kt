@@ -50,4 +50,16 @@ class NotificationParserTest {
         assertEquals(NotificationParser.SummaryType.URGENT_OR_OTP, otp.summaryType)
         assertTrue(tracker.shouldAnnounce("k3", "Google", "Your verification code is 123456", otp, nowMs = 15_000L))
     }
+
+    @Test
+    fun muteManagerSuppressesForTenMinutesAndUnmutes() {
+        NotificationMuteManager.muteFor(600_000L, nowMs = 1_000L)
+        assertTrue(NotificationMuteManager.isMuted(nowMs = 300_000L))
+        assertEquals(301L, NotificationMuteManager.remainingSeconds(nowMs = 300_000L))
+        assertFalse(NotificationMuteManager.isMuted(nowMs = 601_000L))
+
+        NotificationMuteManager.muteFor(600_000L, nowMs = 2_000L)
+        NotificationMuteManager.unmute()
+        assertFalse(NotificationMuteManager.isMuted(nowMs = 3_000L))
+    }
 }

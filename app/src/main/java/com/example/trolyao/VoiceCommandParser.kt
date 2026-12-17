@@ -51,6 +51,16 @@ object VoiceCommandParser {
             listOf("tat", "cong", "tac", "den"),
             listOf("dong", "cong", "tac", "den")
         ),
+        "mute_notifications" to listOf(
+            listOf("tam", "tat", "thong", "bao"),
+            listOf("tat", "doc", "thong", "bao"),
+            listOf("dung", "doc", "thong", "bao"),
+            listOf("im", "lang", "muoi", "phut")
+        ),
+        "unmute_notifications" to listOf(
+            listOf("bat", "doc", "thong", "bao"),
+            listOf("mo", "lai", "thong", "bao")
+        ),
         "time" to listOf(
             listOf("kiem", "tra", "dong", "ho"),
             listOf("xem", "gio", "hien", "tai"),
