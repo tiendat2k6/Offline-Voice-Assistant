@@ -84,6 +84,7 @@ class MainActivity : AppCompatActivity() {
         val btnSetup = createCyberButton("INITIALIZE PERMISSIONS", "#00FFFF")
         val btnStop = createCyberButton("ACCESSIBILITY INTERFACE", "#00FFFF")
         val btnNotify = createCyberButton("NOTIFICATION ACCESS", "#00FFFF")
+        val btnRecorder = createCyberButton("VOICE DATASET RECORDER", "#FFB300")
 
         // khoảng trắng giữa các nút
         val params = LinearLayout.LayoutParams(
@@ -108,6 +109,10 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         }
 
+        btnRecorder.setOnClickListener {
+            startActivity(Intent(this, VoiceSampleRecorderActivity::class.java))
+        }
+
 
         // Add views
         mainLayout.addView(txtTitle)
@@ -115,6 +120,7 @@ class MainActivity : AppCompatActivity() {
         mainLayout.addView(btnSetup, params)
         mainLayout.addView(btnStop, params)
         mainLayout.addView(btnNotify, params)
+        mainLayout.addView(btnRecorder, params)
 
         setContentView(mainLayout)
 

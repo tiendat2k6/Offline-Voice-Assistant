@@ -85,6 +85,24 @@ class AssistantService : AccessibilityService() {
                     flashHandler.removeCallbacksAndMessages(null)
                     Log.d("JARVIS_DEBUG", "Front Light đã đóng thủ công, đồng bộ isFlashOn = false")
                 }
+                VoiceSampleRecorderActivity.ACTION_RECORDER_STATE -> {
+                    val recording = intent.getBooleanExtra(VoiceSampleRecorderActivity.EXTRA_RECORDING, false)
+                    if (recording) {
+                        voiceEngine?.stop()
+                        voiceEngine = null
+                        SherpaVoiceEngine.DebugState.engineStatus = "PAUSED (RECORDER)"
+                        Log.d("JARVIS_DEBUG", "Tạm dừng voiceEngine để nhường mic cho VoiceSampleRecorder.")
+                    } else {
+                        val hasMic = ContextCompat.checkSelfPermission(
+                            this@AssistantService,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasMic) {
+                            initVoiceEngine()
+                            Log.d("JARVIS_DEBUG", "Khởi động lại voiceEngine sau khi đóng VoiceSampleRecorder.")
+                        }
+                    }
+                }
             }
         }
     }
@@ -131,6 +149,7 @@ class AssistantService : AccessibilityService() {
         val filter = IntentFilter().apply {
             addAction("ACTION_TOGGLE_JARVIS")
             addAction(FrontLightActivity.ACTION_FRONT_LIGHT_CLOSED)
+            addAction(VoiceSampleRecorderActivity.ACTION_RECORDER_STATE)
         }
 
         ContextCompat.registerReceiver(

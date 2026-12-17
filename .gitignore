@@ -41,3 +41,8 @@ captures/
 *.jks
 *.keystore
 *.pem
+
+# Custom KWS voice trainer local data & virtualenv
+trainer/.venv/
+trainer/data/
+trainer/models_cache/
