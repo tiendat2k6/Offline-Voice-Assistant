@@ -25,14 +25,8 @@ import kotlin.math.sqrt
  */
 class SherpaVoiceEngine(
     private val assetManager: AssetManager,
-    private val listener: Listener
-) {
-
-    interface Listener {
-        fun onEngineReady()
-        fun onEngineError(message: String)
-        fun onIntentDetected(intent: String, transcript: String)
-    }
+    private val listener: VoiceEngine.Listener
+) : VoiceEngine {
 
     companion object {
         private const val TAG = "JARVIS_SHERPA"
@@ -75,9 +69,9 @@ class SherpaVoiceEngine(
     private var isRunning = false
 
     @Volatile
-    var isPaused = false
+    override var isPaused = false
 
-    fun start() {
+    override fun start() {
         if (isRunning) return
         DebugState.engineStatus = "LOADING MODELS..."
         Thread({
@@ -103,7 +97,7 @@ class SherpaVoiceEngine(
         }
     }
 
-    fun stop() {
+    override fun stop() {
         isRunning = false
         segmentQueue.clear()
         try {

@@ -38,7 +38,7 @@ class AssistantService : AccessibilityService() {
     private val CHANNEL_ID = "Jarvis_Channel"
     private val NOTIFICATION_ID = 123
 
-    private var voiceEngine: SherpaVoiceEngine? = null
+    private var voiceEngine: VoiceEngine? = null
     private var cameraManager: CameraManager? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -177,13 +177,13 @@ class AssistantService : AccessibilityService() {
 
     private fun initVoiceEngine() {
         voiceEngine?.stop()
-        voiceEngine = SherpaVoiceEngine(applicationContext.assets, object : SherpaVoiceEngine.Listener {
+        val engineListener = object : VoiceEngine.Listener {
             override fun onEngineReady() {
-                Log.d("JARVIS_DEBUG", "Hệ thống Silero VAD + Moonshine Base Ready.")
+                Log.d("JARVIS_DEBUG", "Voice engine ready.")
             }
 
             override fun onEngineError(message: String) {
-                Log.e("JARVIS_DEBUG", "Lỗi khởi tạo SherpaVoiceEngine: $message")
+                Log.e("JARVIS_DEBUG", "Lỗi khởi tạo VoiceEngine: $message")
             }
 
             override fun onIntentDetected(intent: String, transcript: String) {
@@ -191,7 +191,17 @@ class AssistantService : AccessibilityService() {
                     executeIntent(intent)
                 }
             }
-        }).also { it.start() }
+        }
+        voiceEngine = if (CustomKwsEngine.hasTrainedModel(applicationContext.assets)) {
+            Log.i("JARVIS_DEBUG", "Phát hiện model tự train tại assets/kws -> khởi động CustomKwsEngine.")
+            CustomKwsEngine(applicationContext.assets, engineListener)
+        } else {
+            Log.i("JARVIS_DEBUG", "Chưa có model tự train tại assets/kws -> dùng SherpaVoiceEngine fallback.")
+            SherpaVoiceEngine(applicationContext.assets, engineListener)
+        }.also {
+            it.isPaused = isPaused
+            it.start()
+        }
     }
 
     private fun executeIntent(intent: String) {

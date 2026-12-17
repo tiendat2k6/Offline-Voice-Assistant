@@ -12,7 +12,13 @@ android {
     // --- CẤU HÌNH ĐỂ SHERPA-ONNX ĐỌC MODEL TRỰC TIẾP KHÔNG GIẢI NÉN ---
     @Suppress("UnstableApiUsage")
     androidResources {
-        noCompress.addAll(listOf("onnx", "txt", "vocab"))
+        noCompress.addAll(listOf("onnx", "txt", "vocab", "json"))
+    }
+
+    packaging {
+        jniLibs {
+            pickFirsts.add("lib/*/libonnxruntime.so")
+        }
     }
 
     defaultConfig {
@@ -71,14 +77,18 @@ dependencies {
     implementation(libs.androidx.activity)
     implementation(libs.androidx.constraintlayout)
 
-    // --- SHERPA-ONNX (SILERO VAD + MOONSHINE TINY) ---
+    // --- SHERPA-ONNX (SILERO VAD + ZIPFORMER-VI FALLBACK) ---
     implementation(files("libs/sherpa-onnx-1.12.20.aar"))
+
+    // --- ONNX RUNTIME (CUSTOM TRAINED KWS CLASSIFIER) ---
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.17.1")
 
     // --- AUDIO & UTILS ---
     implementation("androidx.media:media:1.7.0")
 
     // --- TEST ---
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
 }
