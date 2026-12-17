@@ -11,12 +11,12 @@
     "lockdown"
   ],
   "thresholds": {
-    "lockdown": 0.94
+    "lockdown": 0.90
   },
   "min_similarities": {
-    "lockdown": 0.46
+    "lockdown": 0.40
   },
   "consecutive_hits": {
-    "lockdown": 4
+    "lockdown": 3
   }
 }
