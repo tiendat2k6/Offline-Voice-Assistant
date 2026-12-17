@@ -46,3 +46,5 @@ captures/
 trainer/.venv/
 trainer/data/
 trainer/models_cache/
+trainer/__pycache__/
+*.pyc
