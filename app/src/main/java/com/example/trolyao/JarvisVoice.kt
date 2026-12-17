@@ -8,14 +8,20 @@ import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 object JarvisVoice {
     private var tts: TextToSpeech? = null
+    @Volatile
     var isReady: Boolean = false
         private set
 
-    // lưu trữ các hành động chờ thực hiện sau khi nói xong
-    private val ttsCallbacks = mutableMapOf<String, () -> Unit>()
+    private var isInitializing: Boolean = false
+    private val pendingInitCallbacks = mutableListOf<(Boolean) -> Unit>()
+    private val ttsCallbacks = ConcurrentHashMap<String, () -> Unit>()
+    private val activeUtterances = ConcurrentHashMap.newKeySet<String>()
+    private val utteranceSeq = AtomicLong(0L)
     private val handler = Handler(Looper.getMainLooper())
 
     private var engVoice: Voice? = null
@@ -24,44 +30,49 @@ object JarvisVoice {
     private var lastSpeakEndMs: Long = 0L
 
     fun isSpeakingOrCoolingDown(cooldownMs: Long = 200L): Boolean {
-        if (tts?.isSpeaking == true) return true
+        if (tts?.isSpeaking == true || activeUtterances.isNotEmpty()) return true
         return System.currentTimeMillis() - lastSpeakEndMs < cooldownMs
     }
 
-    // Hàm khởi tạo giọng nói:
+    fun statusSummary(): String {
+        if (!isReady) return if (isInitializing) "INIT..." else "OFF"
+        val en = if (engVoice != null) "EN" else "EN?"
+        val vi = if (vieVoice != null) "VI" else "VI?"
+        return "READY ($en+$vi)"
+    }
+
+    @Synchronized
     fun init(context: Context, onResult: (Boolean) -> Unit) {
-        if (tts == null) {
-            tts = TextToSpeech(context) {status ->
+        if (isReady && tts != null) {
+            onResult(true)
+            return
+        }
+        pendingInitCallbacks.add(onResult)
+        if (isInitializing) return
+
+        isInitializing = true
+        val appContext = context.applicationContext
+        tts = TextToSpeech(appContext) { status ->
+            val callbacks: List<(Boolean) -> Unit>
+            synchronized(this@JarvisVoice) {
+                isInitializing = false
                 if (status == TextToSpeech.SUCCESS) {
                     setupTTS()
                     isReady = true
-                    onResult(true) // báo về là đã sẵn sàng
-
-                    // test ngay khi vừa load xong để nghe thử
-//                    handler.postDelayed({ testNotification() }, 5000)
+                } else {
+                    isReady = false
+                    tts = null
                 }
-                else {
-                    onResult(false) // báo thất bại
-                }
+                callbacks = pendingInitCallbacks.toList()
+                pendingInitCallbacks.clear()
             }
-        }
-        else {
-            // nếu tts đã tồn tại rồi thì báo success luôn
-            onResult(true)
+            val ok = isReady
+            callbacks.forEach { cb -> handler.post { cb(ok) } }
         }
     }
 
     private fun setupTTS() {
-        tts?.apply{
-            // lấy danh sách tất cả các giọng máy hộ trợ
-//            val availableVoices = voices
-//
-//            availableVoices.forEach { voice ->
-//                // In: tên giọng, ngôn ngữ, độ chi tiết (quality), có đang cần mạng không
-//                Log.i("JARVIS", "Voice: ${voice.name} | Locale: ${voice.locale} | Quality: ${voice.quality} | IsNetwork: ${voice.isNetworkConnectionRequired}")
-//            }
-
-            // Cache lại để dùng ngay lập tức, có fallback nếu máy mới chưa tải đúng gói giọng
+        tts?.apply {
             engVoice = voices?.find { it.name == "en-gb-x-gba-local" }
                 ?: voices?.firstOrNull { it.locale.language == "en" && !it.isNetworkConnectionRequired }
                 ?: voices?.firstOrNull { it.locale.language == "en" }
@@ -70,53 +81,107 @@ object JarvisVoice {
                 ?: voices?.firstOrNull { it.locale.language == "vi" && !it.isNetworkConnectionRequired }
                 ?: voices?.firstOrNull { it.locale.language == "vi" }
 
-            // nếu không tìm thấy voice cụ thể, set Locale làm backup
             if (engVoice != null) {
                 voice = engVoice
             } else {
                 language = Locale.UK
             }
 
-//            setPitch(0.92f)
-//            setSpeechRate(1.0f)
-
             setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceID: String?) {}
-                override fun onError(utteranceID: String?) {
-                    lastSpeakEndMs = System.currentTimeMillis()
-                    ttsCallbacks.remove(utteranceID)
+                override fun onStart(utteranceId: String?) {}
+
+                override fun onError(utteranceId: String?) {
+                    handleUtteranceFinished(utteranceId, runCallback = false)
+                }
+
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    handleUtteranceFinished(utteranceId, runCallback = false)
                 }
 
                 override fun onDone(utteranceId: String?) {
-                    lastSpeakEndMs = System.currentTimeMillis()
-                    // Tìm hành động gắn với ID này
-                    val action = ttsCallbacks.remove(utteranceId)
-                    // thực thi hành động trên main thread
-                    action?.let {handler.post {it.invoke()}}
+                    handleUtteranceFinished(utteranceId, runCallback = true)
                 }
             })
         }
     }
 
-    // Hàm thực hiện việc nói:
-    // cho phép chuyền vào 1 hành động (onComplete)
-    fun speak(text: String, isInterrupt: Boolean = false, onComplete: (() -> Unit)? = null) {
-        if (!isReady) return
-
-        // 1. Nếu ngắt lời, phải dọn sạch Map cũ để tránh rò rỉ bộ nhớ và câu cũ chết rồi vẫn gọi onDone
-        if (isInterrupt) { ttsCallbacks.clear() }
-
-        // tạo một ID duy nhất cho mỗi lần nói để không bị lẫn callback
-        val utteranceId = "JARVIS_${System.currentTimeMillis()}"
-
-        // nếu có hành dộng đi kèm, lưu nó vào Map
-        onComplete?.let { ttsCallbacks[utteranceId] = it }
-
-        // xác định chế độ: ngắt lời hay xếp hàng
-        val mode = if (isInterrupt) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-        tts?.speak(text, mode, null, utteranceId)
+    private fun handleUtteranceFinished(utteranceId: String?, runCallback: Boolean) {
+        if (utteranceId != null) {
+            activeUtterances.remove(utteranceId)
+        }
+        if (activeUtterances.isEmpty()) {
+            lastSpeakEndMs = System.currentTimeMillis()
+        }
+        val action = if (utteranceId != null) ttsCallbacks.remove(utteranceId) else null
+        if (runCallback && action != null) {
+            handler.post { action.invoke() }
+        }
     }
 
+    @Synchronized
+    fun speak(text: String, isInterrupt: Boolean = false, onComplete: (() -> Unit)? = null) {
+        if (!isReady || text.isBlank()) return
+        val engine = tts ?: return
+
+        if (isInterrupt) {
+            ttsCallbacks.clear()
+            activeUtterances.clear()
+        }
+
+        if (engVoice != null) {
+            engine.voice = engVoice
+        } else {
+            engine.language = Locale.UK
+        }
+        engine.setSpeechRate(1.0f)
+
+        val utteranceId = "JARVIS_${utteranceSeq.incrementAndGet()}"
+        activeUtterances.add(utteranceId)
+        onComplete?.let { ttsCallbacks[utteranceId] = it }
+
+        val mode = if (isInterrupt) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        val rc = engine.speak(text, mode, null, utteranceId)
+        if (rc != TextToSpeech.SUCCESS) {
+            activeUtterances.remove(utteranceId)
+            ttsCallbacks.remove(utteranceId)
+        }
+    }
+
+    @Synchronized
+    fun speakHybrid(englishPart: String, vietnamesePart: String, onComplete: (() -> Unit)? = null) {
+        if (!isReady) return
+        val engine = tts ?: return
+
+        if (englishPart.isNotBlank()) {
+            if (engVoice != null) engine.voice = engVoice else engine.language = Locale.UK
+            engine.setSpeechRate(1.0f)
+            val enId = "JARVIS_${utteranceSeq.incrementAndGet()}"
+            activeUtterances.add(enId)
+            val rc = engine.speak(englishPart, TextToSpeech.QUEUE_ADD, null, enId)
+            if (rc != TextToSpeech.SUCCESS) {
+                activeUtterances.remove(enId)
+            }
+        }
+
+        if (vietnamesePart.isNotBlank()) {
+            if (vieVoice != null) engine.voice = vieVoice else engine.language = Locale.forLanguageTag("vi-VN")
+            engine.setSpeechRate(1.07f)
+            val viId = "JARVIS_${utteranceSeq.incrementAndGet()}"
+            activeUtterances.add(viId)
+            onComplete?.let { ttsCallbacks[viId] = it }
+            val rc = engine.speak(vietnamesePart, TextToSpeech.QUEUE_ADD, null, viId)
+            if (rc != TextToSpeech.SUCCESS) {
+                activeUtterances.remove(viId)
+                ttsCallbacks.remove(viId)
+            }
+        }
+
+        // Restore English default right after enqueuing the Vietnamese segment
+        if (engVoice != null) engine.voice = engVoice else engine.language = Locale.UK
+        engine.setSpeechRate(1.0f)
+    }
+
+    @Synchronized
     fun shutdown() {
         try {
             tts?.stop()
@@ -126,36 +191,10 @@ object JarvisVoice {
         } finally {
             tts = null
             isReady = false
+            isInitializing = false
+            pendingInitCallbacks.clear()
             ttsCallbacks.clear()
+            activeUtterances.clear()
         }
-    }
-
-    fun speakHybrid(englishPart: String, vietnamesePart: String, onComplete: (() -> Unit)? = null) {
-        if (!isReady) return
-        tts?.apply {
-            // đọc phần đầu bằng tiếng anh
-            if (engVoice != null) voice = engVoice else language = Locale.UK
-            speak(englishPart, isInterrupt = false)
-
-            // set giọng việt và xếp hàng đọc tiếp ngay lập tức kèm callback khi kết thúc toàn bộ
-            setSpeechRate(1.07f) // tăng tốc tiếng việt.
-            if (vieVoice != null) voice = vieVoice else language = Locale.forLanguageTag("vi-VN")
-            speak(vietnamesePart, isInterrupt = false, onComplete = onComplete)
-
-            // set lại giọng anh cho những câu nói khác.
-            setSpeechRate(1.0f) // reset lại tốc độ
-            if (engVoice != null) voice = engVoice else language = Locale.UK
-        }
-    }
-
-    private fun testNotification() {
-        val vieTitle = "1 cái tên rất rất dài: chỉ để xem nó chuẩn bị đọc có lâu ở lần đầu tiên hay không thôi."
-        speakHybrid("Sir, you have a new message from ", "$vieTitle")
-
-        // nghỉ 1 giây giữa 2 giọng
-//        tts?.playSilentUtterance(1000L, TextToSpeech.QUEUE_ADD, "PAUSE_ID")
-//
-//        val finalTitle = "your mother"
-//        speak("You have a new message from $finalTitle, Sir")
     }
 }

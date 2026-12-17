@@ -38,8 +38,10 @@ class MainActivity : AppCompatActivity() {
         override fun run() {
             val d = SherpaVoiceEngine.DebugState
             val vadText = if (d.vadActive) "SPEECH" else "SILENCE"
+            val notifyOn = isNotificationListenerEnabled()
             txtStatus.text = buildString {
                 append("ENGINE: ${d.engineStatus}\n")
+                append("NOTIFY: ${if (notifyOn) "ON" else "OFF"} | TTS: ${JarvisVoice.statusSummary()}\n")
                 append("MIC RMS: ${"%.4f".format(d.rms)} | GAIN: ${"%.1fx".format(d.gain)} | VAD: $vadText\n")
                 append("HEARD: \"${d.lastTranscript}\" -> ${d.lastOutcome}")
             }
@@ -169,6 +171,12 @@ class MainActivity : AppCompatActivity() {
             // cài đặt padding
             setPadding(40, 40, 40, 40)
         }
+    }
+
+    private fun isNotificationListenerEnabled(): Boolean {
+        val enabled = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return false
+        val target = ComponentName(this, NotificationService::class.java).flattenToString()
+        return enabled.split(':').any { it.equals(target, ignoreCase = true) }
     }
 
     private fun checkAllPermissions() {

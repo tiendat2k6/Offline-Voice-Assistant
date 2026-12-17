@@ -1,38 +1,30 @@
 package com.example.trolyao
 
 import android.app.Notification
+import android.app.NotificationManager
+import android.content.Context
+import android.media.AudioManager
+import android.os.Build
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import com.example.trolyao.JarvisVoice.speak
 import com.example.trolyao.JarvisVoice.speakHybrid
-import java.text.Normalizer
-import java.util.Locale
-import java.util.regex.Pattern
 
 class NotificationService : NotificationListenerService() {
 
-    // lưu thời điểm cuối cùng đọc thông báo của từng người gửi
-    // key: tên người gửi (Title), value: thời gian (ms)
-    private val lastReadMap = mutableMapOf<String, Long>()
+    private val decisionTracker = NotificationDecisionTracker(
+        messageCooldownMs = 60_000L,
+        reactionCooldownMs = 60_000L
+    )
 
-    // khoảng cách thời gian tối thiểu giữa 2 lần đọc
-    private val COOLDOWN_TIME = 60000L
-
-    // lọc: chỉ đọc nếu là Zalo, Messenger, Gmail
-    private val targetApps = listOf("com.zing.zalo", "com.facebook.orca", "com.google.android.gm")
+    // Chỉ đọc nếu là Zalo, Messenger, Gmail
+    private val targetApps = setOf("com.zing.zalo", "com.facebook.orca", "com.google.android.gm")
 
     private val relationshipMap = mapOf(
         "Gia đình mình" to "your family group",
         "Ông cháu thành" to "your family group"
     )
-
-    fun processTitle(input: String): Pair<String, Boolean> {
-        val temp = Normalizer.normalize(input, Normalizer.Form.NFD)
-        // nếu độ dài temp khác input thì chắc chắn do có dấu -> cần đổi ngôn ngữ
-        val hasAccent = input.length != temp.length || input.contains("đ", ignoreCase = true)
-        return Pair(input, hasAccent)
-    }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -41,86 +33,133 @@ class NotificationService : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        // Kiểm tra nếu gói dữ liệu bị rỗng
         val notification = sbn?.notification ?: return
-
-        // loại bỏ thông báo đang diễn ra (cuộc gọi, trình phát nhạc, ...)
         if (sbn.isOngoing) return
-
-        // loại bỏ thông báo tóm tắt (group summary) của hệ thống
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+        if (sbn.packageName !in targetApps) return
 
-        // 1. Lọc thông báo có độ ưu tiên thấp (Mức MIN hoặc LOW thường là tiến trình ngầm)
-        // Notification.PRIORITY_DEFAULT (0) trở lên mới là tin nhắn quan trọng
+        // Bỏ qua các thông báo tiến trình / cuộc gọi / dịch vụ ngầm
+        when (notification.category) {
+            Notification.CATEGORY_CALL,
+            Notification.CATEGORY_PROGRESS,
+            Notification.CATEGORY_SERVICE,
+            Notification.CATEGORY_SYSTEM -> return
+        }
+        @Suppress("DEPRECATION")
         if (notification.priority < Notification.PRIORITY_DEFAULT) return
 
-        // -------------------------------------------------------------------------
+        if (shouldSuppressForCallOrSilent()) return
 
-        // lấy tên package (id của ứng dụng gửi thông báo)
-        val packageName = sbn.packageName
+        val extras = notification.extras ?: return
+        val rawTitle = extractBestTitle(extras)
+        val rawText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
 
-        // nếu không phải thông báo từ những app mình cần thì thoát
-        if (packageName !in targetApps)
+        if (NotificationParser.isSystemNoiseText(rawText)) return
+
+        val parsed = NotificationParser.parse(
+            packageName = sbn.packageName,
+            rawTitle = rawTitle,
+            rawText = rawText,
+            relationshipMap = relationshipMap
+        )
+
+        val nowMs = System.currentTimeMillis()
+        if (!decisionTracker.shouldAnnounce(sbn.key, rawTitle, rawText, parsed, nowMs)) {
             return
-
-        // truy cập vào "kho hành lý" extras của thông báo
-        val extras = sbn.notification.extras
-
-        // bóc tách tên người gửi
-        val rawTitle = extras.getString(Notification.EXTRA_TITLE) ?: "Someone"
-        // lấy nội dung thông báo
-        val rawText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
-
-        // kiểm tra xem có phải là hành động "bày tỏ cảm xúc không"
-        val reactionKeywords = listOf("bày tỏ cảm xúc", "đã thả tim", "đã tim", "reacted to")
-        val isReaction = reactionKeywords.any { rawText.lowercase().contains(it) }
-
-        if (isReaction) {
-            speak("Just a reaction, Sir.")
-            return // xong việc, thoát luôn
         }
 
-        // Tìm kiếm: nếu title chứa từ khóa trong Map (ví dụ "Mẹ (2 tin nhắn))
-        val matchedKey = relationshipMap.keys.find {rawTitle.contains(it) }
+        announceParsed(parsed)
+    }
 
-        val (finalTitle, isVietnamese) = if (matchedKey != null) {
-            // Nếu khớp Map -> Dùng tiếng Anh (false)
-            relationshipMap[matchedKey] to false
-        }
-        else {
-            // Không khớp -> Check xem có dấu không để đọc tiếng việt
-            processTitle(rawTitle)
-        }
+    private fun extractBestTitle(extras: android.os.Bundle): String {
+        val directTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val conversationTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
 
-
-        // xử lý
-        val currentTime = System.currentTimeMillis()
-        val lastTime = lastReadMap[finalTitle] ?: 0L
-
-        // kiểm tra nếu không phải spam thì đọc
-        if (currentTime - lastTime > COOLDOWN_TIME) {
-
-            if (isVietnamese == false) {
-                speak("You have a new message from $finalTitle, Sir")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            @Suppress("DEPRECATION")
+            val messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+            if (!messages.isNullOrEmpty()) {
+                val lastBundle = messages.lastOrNull() as? android.os.Bundle
+                val senderPerson = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    @Suppress("DEPRECATION")
+                    lastBundle?.getParcelable<android.app.Person>("sender_person")?.name?.toString()?.trim().orEmpty()
+                } else {
+                    ""
+                }
+                val sender = senderPerson.ifEmpty {
+                    lastBundle?.getCharSequence("sender")?.toString()?.trim().orEmpty()
+                }
+                if (sender.isNotEmpty() && !sender.equals("Bạn", ignoreCase = true) && !sender.equals("You", ignoreCase = true)) {
+                    return if (conversationTitle.isNotEmpty() && conversationTitle != sender) {
+                        "$sender in $conversationTitle"
+                    } else {
+                        sender
+                    }
+                }
             }
-            else {
-                speakHybrid("Sir, you have a new message from ", "$finalTitle")
-            }
-
-            // xoá dữ liệu để tránh tràn
-            if (lastReadMap.size > 20) lastReadMap.clear()
-            // cập nhật lại thời điểm đọc cuối cùng cho người này
-            lastReadMap[finalTitle!!] = currentTime
         }
-//        else if (packageName !in targetApps) {
-//            val appName = try {
-//                val info = packageManager.getApplicationInfo(packageName, 0)
-//                packageManager.getApplicationLabel(info).toString()
-//            } catch (e: Exception) {
-//                "Unknown App"
-//            }
-//
-//            speak("Sir, $appName is requesting your attention.")
-//        }
+        return directTitle.ifEmpty { conversationTitle.ifEmpty { "Someone" } }
+    }
+
+    private fun shouldSuppressForCallOrSilent(): Boolean {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audioManager != null) {
+            val mode = audioManager.mode
+            if (mode == AudioManager.MODE_IN_CALL ||
+                mode == AudioManager.MODE_IN_COMMUNICATION ||
+                mode == AudioManager.MODE_RINGTONE
+            ) {
+                Log.d("JARVIS_DEBUG", "Chặn đọc thông báo vì đang có cuộc gọi (mode=$mode).")
+                return true
+            }
+            if (audioManager.ringerMode != AudioManager.RINGER_MODE_NORMAL) {
+                Log.d("JARVIS_DEBUG", "Chặn đọc thông báo vì máy đang ở chế độ Im lặng/Rung.")
+                return true
+            }
+        }
+
+        val notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        if (notifManager != null && notifManager.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL) {
+            Log.d("JARVIS_DEBUG", "Chặn đọc thông báo vì máy đang bật Không làm phiền (DND).")
+            return true
+        }
+        return false
+    }
+
+    private fun announceParsed(parsed: NotificationParser.ParsedNotification) {
+        val sender = parsed.cleanSender
+        when (parsed.summaryType) {
+            NotificationParser.SummaryType.REACTION -> {
+                speak("Just a reaction, Sir.")
+            }
+            NotificationParser.SummaryType.MISSED_CALL -> {
+                if (!parsed.isVietnamese) {
+                    speak("Missed call from $sender, Sir.")
+                } else {
+                    speakHybrid("Sir, missed call from ", sender)
+                }
+            }
+            NotificationParser.SummaryType.MEDIA -> {
+                if (!parsed.isVietnamese) {
+                    speak("$sender sent media, Sir.")
+                } else {
+                    speakHybrid("Sir, media message from ", sender)
+                }
+            }
+            NotificationParser.SummaryType.URGENT_OR_OTP -> {
+                if (!parsed.isVietnamese) {
+                    speak("Important alert from $sender, Sir.")
+                } else {
+                    speakHybrid("Sir, important alert from ", sender)
+                }
+            }
+            NotificationParser.SummaryType.MESSAGE -> {
+                if (!parsed.isVietnamese) {
+                    speak("You have a new message from $sender, Sir.")
+                } else {
+                    speakHybrid("Sir, you have a new message from ", sender)
+                }
+            }
+        }
     }
 }
