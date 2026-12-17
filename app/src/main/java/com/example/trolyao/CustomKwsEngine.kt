@@ -273,7 +273,8 @@ class CustomKwsEngine(
                     sqSum += norm * norm
                 }
                 System.arraycopy(melInputSamples, STEP_SAMPLES, overlapTail, 0, MEL_OVERLAP_SAMPLES)
-                SherpaVoiceEngine.DebugState.rms = sqrt(sqSum / STEP_SAMPLES)
+                val stepRms = sqrt(sqSum / STEP_SAMPLES)
+                SherpaVoiceEngine.DebugState.rms = stepRms
 
                 val newMelFrames = runMelSpectrogram(melInputSamples) // 8 * 32 floats
                 appendMelFrames(melRing, newMelFrames)
@@ -285,20 +286,26 @@ class CustomKwsEngine(
                 embFilledSteps = minOf(EMB_SEQ_LEN, embFilledSteps + 1)
                 if (embFilledSteps < EMB_SEQ_LEN) continue
 
-                val probs = runClassifierHead(embRing)
-                val decision = decisionTracker.update(probs, System.currentTimeMillis())
+                val (probs, sims) = runClassifierHead(embRing)
+                val decision = decisionTracker.update(probs, System.currentTimeMillis(), sims, stepRms)
                 SherpaVoiceEngine.DebugState.vadActive = decision.topLabel != "background"
                 SherpaVoiceEngine.DebugState.lastTranscript =
-                    "${decision.topLabel} (${"%.2f".format(decision.topScore)})"
+                    "${decision.topLabel} (${"%.2f".format(decision.topScore)} | s=${"%.2f".format(decision.topSimilarity)})"
 
                 if (decision.topLabel != "background" && decision.topScore >= 0.40f) {
-                    Log.d(TAG, "Candidate ${decision.topLabel} score=${"%.3f".format(decision.topScore)}")
+                    Log.d(
+                        TAG,
+                        "Candidate ${decision.topLabel} score=${"%.3f".format(decision.topScore)} sim=${"%.3f".format(decision.topSimilarity)} rms=${"%.4f".format(stepRms)}"
+                    )
                 }
 
                 val intent = decision.triggeredIntent
                 if (intent != null) {
                     SherpaVoiceEngine.DebugState.lastOutcome = "KWS: $intent (${"%.2f".format(decision.topScore)})"
-                    Log.i(TAG, "Triggered custom command=$intent score=${"%.3f".format(decision.topScore)}")
+                    Log.i(
+                        TAG,
+                        "Triggered custom command=$intent score=${"%.3f".format(decision.topScore)} sim=${"%.3f".format(decision.topSimilarity)}"
+                    )
                     listener.onIntentDetected(intent, decision.topLabel)
                 }
             }
@@ -352,7 +359,7 @@ class CustomKwsEngine(
         }
     }
 
-    private fun runClassifierHead(embWindow16x96: FloatArray): FloatArray {
+    private fun runClassifierHead(embWindow16x96: FloatArray): Pair<FloatArray, FloatArray?> {
         val env = ortEnv!!
         val sess = headSession!!
         OnnxTensor.createTensor(
@@ -361,7 +368,9 @@ class CustomKwsEngine(
             longArrayOf(1L, EMB_SEQ_LEN.toLong(), EMB_DIM.toLong())
         ).use { tensor ->
             sess.run(mapOf(headInputName to tensor)).use { results ->
-                return flattenFloatOutput(results[0].value)
+                val probs = flattenFloatOutput(results[0].value)
+                val sims = if (results.size() > 1) flattenFloatOutput(results[1].value) else null
+                return probs to sims
             }
         }
     }

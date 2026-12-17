@@ -23,9 +23,11 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
 SAMPLE_RATE = 16000
+STEP_SAMPLES = 1280
 WINDOW_SAMPLES = 32480  # 2.03s -> 200 mel frames -> exactly 16 embedding steps of 96 dims
 MEL_CONTEXT_FRAMES = 76
 MEL_STEP_FRAMES = 8
+MEL_BINS = 32
 EMB_SEQ_LEN = 16
 EMB_DIM = 96
 
@@ -75,11 +77,31 @@ NEGATIVE_TTS_PHRASES: list[tuple[str, str]] = [
 
 
 class KwsCommandHead(nn.Module):
-    """Lightweight GRU + Mean/Last pooled multi-class classifier over [B, 16, 96] embeddings."""
+    """Lightweight GRU classifier + centered-cosine OOD similarity over [B, 16, 96] embeddings."""
 
-    def __init__(self, num_classes: int, hidden_dim: int = 96):
+    def __init__(
+        self,
+        num_classes: int,
+        bg_mean: np.ndarray | None = None,
+        class_protos: np.ndarray | None = None,
+        hidden_dim: int = 96,
+    ):
         super().__init__()
         self.hidden_dim = hidden_dim
+        flat_dim = EMB_SEQ_LEN * EMB_DIM
+        init_bg = (
+            torch.from_numpy(bg_mean.astype(np.float32)).reshape(1, flat_dim)
+            if bg_mean is not None
+            else torch.zeros(1, flat_dim, dtype=torch.float32)
+        )
+        init_protos = (
+            torch.from_numpy(class_protos.astype(np.float32)).reshape(num_classes, flat_dim)
+            if class_protos is not None
+            else torch.zeros(num_classes, flat_dim, dtype=torch.float32)
+        )
+        self.register_buffer("bg_mean", init_bg)
+        self.register_buffer("class_protos", init_protos)
+
         self.norm = nn.LayerNorm(EMB_DIM)
         self.proj = nn.Sequential(
             nn.Linear(EMB_DIM, hidden_dim),
@@ -94,14 +116,19 @@ class KwsCommandHead(nn.Module):
             nn.Linear(hidden_dim, num_classes),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         h = self.proj(self.norm(x))
         h0 = torch.zeros(1, x.size(0), self.hidden_dim, dtype=x.dtype, device=x.device)
         seq_out, _ = self.gru(h, h0)
         last_step = seq_out[:, -1, :]
         mean_pool = seq_out.mean(dim=1)
         logits = self.head(torch.cat([last_step, mean_pool], dim=-1))
-        return torch.softmax(logits, dim=-1)
+        probs = torch.softmax(logits, dim=-1)
+
+        flat = x.reshape(x.size(0), -1) - self.bg_mean
+        flat_norm = flat / (torch.linalg.norm(flat, dim=-1, keepdim=True) + 1e-6)
+        sims = torch.matmul(flat_norm, self.class_protos.t())
+        return probs, sims
 
 
 def ensure_backbones() -> tuple[Path, Path]:
@@ -277,13 +304,13 @@ def augment_positive(
         new_grid = np.linspace(0.0, 1.0, new_len, endpoint=False)
         x = np.interp(new_grid, old_grid, x).astype(np.float32)
 
-    # Simulate close, normal, far-field, and whispered volume levels
-    gain = rng.choice([rng.uniform(0.18, 0.45), rng.uniform(0.50, 1.0), rng.uniform(1.0, 1.45)])
+    # Simulate close, normal, and moderate far-field levels without drowning speech in noise
+    gain = rng.choice([rng.uniform(0.35, 0.58), rng.uniform(0.60, 1.0), rng.uniform(1.0, 1.38)])
     x = x * gain
 
-    window = place_in_window(x, rng, tail_padding_range=(0, int(0.45 * SAMPLE_RATE)))
+    window = place_in_window(x, rng, tail_padding_range=(int(0.04 * SAMPLE_RATE), int(0.38 * SAMPLE_RATE)))
 
-    # Mix real room noise or synthetic pink-like room floor at varied SNR (5dB - 24dB)
+    # Mix real room noise or synthetic pink-like room floor at realistic SNR (10dB - 26dB)
     speech_rms = float(np.sqrt(np.mean(x**2)) + 1e-6)
     if noise_pool and rng.random() < 0.85:
         bg_src = rng.choice(noise_pool)
@@ -298,7 +325,7 @@ def augment_positive(
         noise = np.convolve(white, np.array([0.5, 0.35, 0.15], dtype=np.float32), mode="same")
 
     noise_rms = float(np.sqrt(np.mean(noise**2)) + 1e-6)
-    snr_db = rng.uniform(5.0, 24.0)
+    snr_db = rng.uniform(10.0, 26.0)
     target_noise_rms = speech_rms / (10.0 ** (snr_db / 20.0))
     window = window + noise * (target_noise_rms / noise_rms)
     return np.clip(window, -32768.0, 32767.0).astype(np.float32)
@@ -356,17 +383,21 @@ class BackboneExtractor:
         return all_embeddings
 
 
-def slice_negative_windows(clips: list[np.ndarray], max_windows: int, rng: random.Random) -> list[np.ndarray]:
+def slice_negative_windows(
+    clips: list[np.ndarray],
+    max_windows: int,
+    rng: random.Random,
+    hop_samples: int = 2560,
+) -> list[np.ndarray]:
     windows: list[np.ndarray] = []
     for raw in clips:
-        if len(raw) < SAMPLE_RATE // 2:
+        if len(raw) < SAMPLE_RATE // 3:
             continue
         if len(raw) <= WINDOW_SAMPLES:
             win = place_in_window(raw, rng, tail_padding_range=(0, SAMPLE_RATE))
             windows.append(win)
             continue
-        hop = SAMPLE_RATE // 2
-        for pos in range(0, len(raw) - WINDOW_SAMPLES + 1, hop):
+        for pos in range(0, len(raw) - WINDOW_SAMPLES + 1, hop_samples):
             windows.append(raw[pos : pos + WINDOW_SAMPLES].astype(np.float32))
     rng.shuffle(windows)
     return windows[:max_windows]
@@ -374,19 +405,81 @@ def slice_negative_windows(clips: list[np.ndarray], max_windows: int, rng: rando
 
 def build_synthetic_noise_windows(count: int, np_rng: np.random.Generator) -> list[np.ndarray]:
     out: list[np.ndarray] = []
-    for _ in range(count):
-        amp = float(np_rng.uniform(5.0, 600.0))
-        white = np_rng.normal(0.0, amp, size=WINDOW_SAMPLES).astype(np.float32)
-        out.append(np.clip(white, -32768.0, 32767.0))
+    b_low, a_low = signal.butter(3, 420.0 / (SAMPLE_RATE / 2), "low")
+    b_band, a_band = signal.butter(3, [250.0 / (SAMPLE_RATE / 2), 2400.0 / (SAMPLE_RATE / 2)], "band")
+    t_env = np.linspace(0.0, 1.0, WINDOW_SAMPLES, dtype=np.float32)
+
+    for i in range(count):
+        mode = i % 4
+        if mode == 0:
+            # Steady white / electronic floor
+            amp = float(np_rng.uniform(5.0, 700.0))
+            w = np_rng.normal(0.0, amp, size=WINDOW_SAMPLES).astype(np.float32)
+        elif mode == 1:
+            # Modulated low-frequency wind / fan buffeting on microphone
+            amp = float(np_rng.uniform(200.0, 9000.0))
+            raw = np_rng.normal(0.0, amp, size=WINDOW_SAMPLES).astype(np.float32)
+            env = 0.25 + 0.75 * np.abs(np.sin(2.0 * np.pi * float(np_rng.uniform(0.5, 2.5)) * t_env + float(np_rng.uniform(0, 3.14))))
+            w = signal.lfilter(b_low, a_low, raw).astype(np.float32) * env
+        elif mode == 2:
+            # Band-limited speech-like bursts / breath / friction noise
+            amp = float(np_rng.uniform(150.0, 4500.0))
+            raw = np_rng.normal(0.0, amp, size=WINDOW_SAMPLES).astype(np.float32)
+            gate = np.zeros(WINDOW_SAMPLES, dtype=np.float32)
+            s = int(np_rng.integers(0, WINDOW_SAMPLES - 6400))
+            d = int(np_rng.integers(2400, 12000))
+            gate[s : min(WINDOW_SAMPLES, s + d)] = 1.0
+            w = signal.lfilter(b_band, a_band, raw).astype(np.float32) * gate
+        else:
+            # Impulse taps / desk bumps / rustling clicks
+            w = np_rng.normal(0.0, 40.0, size=WINDOW_SAMPLES).astype(np.float32)
+            for _ in range(int(np_rng.integers(1, 5))):
+                pos = int(np_rng.integers(0, WINDOW_SAMPLES - 800))
+                w[pos : pos + 400] += np_rng.normal(0.0, float(np_rng.uniform(500.0, 6000.0)), size=400).astype(np.float32) * np.exp(-np.linspace(0.0, 5.0, 400, dtype=np.float32))
+        out.append(np.clip(w, -32768.0, 32767.0).astype(np.float32))
     return out
+
+
+def stream_embeddings_for_clip(extractor: BackboneExtractor, audio: np.ndarray) -> np.ndarray:
+    """Streams an arbitrary-length audio array at exact 80ms steps matching Android CustomKwsEngine."""
+    if len(audio) < STEP_SAMPLES * 26:
+        return np.zeros((0, EMB_SEQ_LEN, EMB_DIM), dtype=np.float32)
+
+    mel_ring = np.zeros((MEL_CONTEXT_FRAMES, MEL_BINS), dtype=np.float32)
+    emb_ring = np.zeros((EMB_SEQ_LEN, EMB_DIM), dtype=np.float32)
+    overlap = np.zeros(480, dtype=np.float32)
+    mel_filled = 0
+    emb_filled = 0
+    embs_out: list[np.ndarray] = []
+
+    for start in range(0, len(audio) - STEP_SAMPLES + 1, STEP_SAMPLES):
+        step = audio[start : start + STEP_SAMPLES].astype(np.float32)
+        step = step - float(np.mean(step))
+        chunk = np.concatenate([overlap, step])[None, :].astype(np.float32)
+        overlap = step[-480:]
+
+        m = np.squeeze(extractor.mel_sess.run(None, {extractor.mel_in: chunk})[0]) / 10.0 + 2.0
+        mel_ring = np.concatenate([mel_ring[MEL_STEP_FRAMES:], m], axis=0)
+        mel_filled = min(MEL_CONTEXT_FRAMES, mel_filled + MEL_STEP_FRAMES)
+        if mel_filled < MEL_CONTEXT_FRAMES:
+            continue
+
+        e = np.squeeze(extractor.emb_sess.run(None, {extractor.emb_in: mel_ring[None, :, :, None]})[0])
+        emb_ring = np.concatenate([emb_ring[1:], e[None, :]], axis=0)
+        emb_filled = min(EMB_SEQ_LEN, emb_filled + 1)
+        if emb_filled < EMB_SEQ_LEN:
+            continue
+        embs_out.append(emb_ring.copy())
+
+    return np.stack(embs_out, axis=0) if embs_out else np.zeros((0, EMB_SEQ_LEN, EMB_DIM), dtype=np.float32)
 
 
 def default_threshold_for(label: str) -> float:
     if label == "lockdown":
-        return 0.92
+        return 0.94
     if label == "lock_screen":
-        return 0.86
-    return 0.82
+        return 0.88
+    return 0.84
 
 
 def train_and_export(args: argparse.Namespace) -> None:
@@ -463,24 +556,25 @@ def train_and_export(args: argparse.Namespace) -> None:
                 val_windows.append(augment_positive(clip, bg_clips, rng, np_rng))
                 val_targets.append(class_idx)
 
-    # Balance negative windows against total positive training samples
+    # Balance negative windows densely against positive training samples
     num_pos_train = len(train_windows)
-    target_neg_total = max(num_pos_train // max(1, len(command_dirs)) * 2, 160)
+    target_neg_total = max(num_pos_train * 2, 400)
     neg_pool = (
-        slice_negative_windows(bg_clips, max_windows=target_neg_total, rng=rng)
-        + slice_negative_windows(tts_clips, max_windows=target_neg_total, rng=rng)
-        + build_synthetic_noise_windows(max(40, target_neg_total // 4), np_rng)
+        slice_negative_windows(bg_clips, max_windows=target_neg_total, rng=rng, hop_samples=2560)
+        + slice_negative_windows(tts_clips, max_windows=target_neg_total, rng=rng, hop_samples=2560)
+        + build_synthetic_noise_windows(max(240, target_neg_total // 2), np_rng)
     )
-    # Also create partial/truncated positive chunks (first 40%) as hard negatives so partial syllables map to background
+    # Truncated command crops (first 35%-55%) as hard negatives so partial speech maps to background
     for cmd_dir in command_dirs:
-        for p in sorted(cmd_dir.glob("*.wav"))[:8]:
+        for p in sorted(cmd_dir.glob("*.wav")):
             raw = trim_silence(load_wav_pcm16_scale(p))
-            if len(raw) > SAMPLE_RATE // 2:
-                partial = raw[: int(len(raw) * 0.40)]
-                neg_pool.append(place_in_window(partial, rng, tail_padding_range=(0, SAMPLE_RATE // 2)))
+            if len(raw) > SAMPLE_RATE // 3:
+                for frac in (0.35, 0.55):
+                    partial = raw[: int(len(raw) * frac)]
+                    neg_pool.append(place_in_window(partial, rng, tail_padding_range=(0, SAMPLE_RATE // 2)))
 
     rng.shuffle(neg_pool)
-    neg_split = max(20, int(len(neg_pool) * 0.8))
+    neg_split = max(30, int(len(neg_pool) * 0.8))
     for w in neg_pool[:neg_split]:
         train_windows.append(w)
         train_targets.append(0)
@@ -494,63 +588,120 @@ def train_and_export(args: argparse.Namespace) -> None:
     x_val = extractor.extract_batch(np.stack(val_windows, axis=0))
     y_val = np.array(val_targets, dtype=np.int64)
 
-    # Weight background slightly higher to penalize false alarms
-    counts = np.bincount(y_train, minlength=len(labels)).astype(np.float32)
-    weights = counts.sum() / np.maximum(counts, 1.0)
-    weights = weights / weights.mean()
-    weights[0] *= 1.35
-    class_weights = torch.tensor(weights, dtype=torch.float32)
+    # Compute centered-cosine OOD prototypes (separates real voice signature from wind/background)
+    flat_dim = EMB_SEQ_LEN * EMB_DIM
+    bg_embs_flat = x_train[y_train == 0].reshape(-1, flat_dim)
+    bg_mean = bg_embs_flat.mean(axis=0).astype(np.float32)
+    class_protos = np.zeros((len(labels), flat_dim), dtype=np.float32)
+    min_cmd_sim: dict[str, float] = {}
+    for idx, name in enumerate(labels):
+        if idx == 0:
+            continue
+        cls_embs = x_train[y_train == idx].reshape(-1, flat_dim) - bg_mean
+        cls_norm = cls_embs / (np.linalg.norm(cls_embs, axis=1, keepdims=True) + 1e-6)
+        proto = cls_norm.mean(axis=0)
+        proto = proto / (np.linalg.norm(proto) + 1e-6)
+        class_protos[idx] = proto.astype(np.float32)
+        bg_c = bg_embs_flat - bg_mean
+        bg_c_norm = bg_c / (np.linalg.norm(bg_c, axis=1, keepdims=True) + 1e-6)
+        bg_max_sim = float(np.percentile(bg_c_norm @ proto, 99)) if len(bg_c_norm) else 0.35
+        cmd_low_sim = float(np.percentile(cls_norm @ proto, 5))
+        min_cmd_sim[name] = round(max(0.32, min(0.55, (bg_max_sim + cmd_low_sim) * 0.5)), 3)
+        print(f"  OOD prototype [{name}]: cmd_p5={cmd_low_sim:.3f}, bg_p99={bg_max_sim:.3f} -> gate={min_cmd_sim[name]}")
 
-    train_loader = DataLoader(
-        TensorDataset(torch.from_numpy(x_train), torch.from_numpy(y_train)),
-        batch_size=32,
-        shuffle=True,
+    # Build dense 80ms stream cache from background + wind for Hard-Negative Mining
+    stream_neg_embs_list: list[np.ndarray] = []
+    for clip in bg_clips:
+        se = stream_embeddings_for_clip(extractor, clip)
+        if len(se) > 0:
+            stream_neg_embs_list.append(se)
+    wind_stream_clips = build_synthetic_noise_windows(16, np_rng)
+    for w_clip in wind_stream_clips:
+        se = stream_embeddings_for_clip(extractor, w_clip)
+        if len(se) > 0:
+            stream_neg_embs_list.append(se)
+    stream_neg_embs = (
+        np.concatenate(stream_neg_embs_list, axis=0)
+        if stream_neg_embs_list
+        else np.zeros((0, EMB_SEQ_LEN, EMB_DIM), dtype=np.float32)
     )
 
-    model = KwsCommandHead(num_classes=len(labels))
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-2)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+    def _run_training_phase(x_tr: np.ndarray, y_tr: np.ndarray, epochs: int, lr: float, model_obj: KwsCommandHead) -> None:
+        counts = np.bincount(y_tr, minlength=len(labels)).astype(np.float32)
+        weights = counts.sum() / np.maximum(counts, 1.0)
+        weights = weights / weights.mean()
+        weights[0] *= 1.65
+        class_weights = torch.tensor(weights, dtype=torch.float32)
 
-    x_val_t = torch.from_numpy(x_val)
-    best_score = -1.0
-    best_state = {k: v.clone() for k, v in model.state_dict().items()}
+        train_loader = DataLoader(
+            TensorDataset(torch.from_numpy(x_tr), torch.from_numpy(y_tr)),
+            batch_size=32,
+            shuffle=True,
+        )
+        optimizer = torch.optim.AdamW(model_obj.parameters(), lr=lr, weight_decay=1e-2)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
+        x_val_t = torch.from_numpy(x_val)
 
-    for epoch in range(1, args.epochs + 1):
-        model.train()
-        total_loss = 0.0
-        for bx, by in train_loader:
-            optimizer.zero_grad()
-            probs = model(bx)
-            log_probs = torch.log(torch.clamp(probs, min=1e-7))
-            loss = nn.functional.nll_loss(log_probs, by, weight=class_weights)
-            loss.backward()
-            optimizer.step()
-            total_loss += float(loss.item()) * len(bx)
-        scheduler.step()
+        best_score = -1.0
+        best_state = {k: v.clone() for k, v in model_obj.state_dict().items()}
 
-        model.eval()
+        for epoch in range(1, epochs + 1):
+            model_obj.train()
+            total_loss = 0.0
+            for bx, by in train_loader:
+                optimizer.zero_grad()
+                probs, _ = model_obj(bx)
+                log_probs = torch.log(torch.clamp(probs, min=1e-7))
+                loss = nn.functional.nll_loss(log_probs, by, weight=class_weights)
+                loss.backward()
+                optimizer.step()
+                total_loss += float(loss.item()) * len(bx)
+            scheduler.step()
+
+            model_obj.eval()
+            with torch.no_grad():
+                val_probs, _ = model_obj(x_val_t)
+                val_probs_np = val_probs.numpy()
+                val_preds = np.argmax(val_probs_np, axis=1)
+                val_acc = float(np.mean(val_preds == y_val))
+                bg_mask = y_val == 0
+                bg_fp = float(np.mean(val_preds[bg_mask] != 0)) if np.any(bg_mask) else 0.0
+                score = val_acc - 0.8 * bg_fp
+                if score >= best_score:
+                    best_score = score
+                    best_state = {k: v.clone() for k, v in model_obj.state_dict().items()}
+
+            if epoch == 1 or epoch % 5 == 0 or epoch == epochs:
+                print(
+                    f"Epoch {epoch:02d}/{epochs} | loss={total_loss / len(x_tr):.4f} "
+                    f"| val_acc={val_acc * 100:.1f}% | bg_false_positive={bg_fp * 100:.1f}%"
+                )
+
+        model_obj.load_state_dict(best_state)
+        model_obj.eval()
+
+    model = KwsCommandHead(num_classes=len(labels), bg_mean=bg_mean, class_protos=class_protos)
+    print("\n--- Phase 1 Training ---")
+    _run_training_phase(x_train, y_train, epochs=max(10, args.epochs // 2), lr=1.5e-3, model_obj=model)
+
+    # Phase 2: Hard-Negative Mining across full 80ms stream
+    if len(stream_neg_embs) > 0:
         with torch.no_grad():
-            val_probs = model(x_val_t).numpy()
-            val_preds = np.argmax(val_probs, axis=1)
-            val_acc = float(np.mean(val_preds == y_val))
-            bg_mask = y_val == 0
-            bg_fp = float(np.mean(val_preds[bg_mask] != 0)) if np.any(bg_mask) else 0.0
-            score = val_acc - 0.5 * bg_fp
-            if score >= best_score:
-                best_score = score
-                best_state = {k: v.clone() for k, v in model.state_dict().items()}
-
-        if epoch == 1 or epoch % 5 == 0 or epoch == args.epochs:
-            print(
-                f"Epoch {epoch:02d}/{args.epochs} | loss={total_loss / len(x_train):.4f} "
-                f"| val_acc={val_acc * 100:.1f}% | bg_false_positive={bg_fp * 100:.1f}%"
-            )
-
-    model.load_state_dict(best_state)
-    model.eval()
+            s_probs, _ = model(torch.from_numpy(stream_neg_embs))
+            non_bg_max = np.max(s_probs.numpy()[:, 1:], axis=1)
+            hard_idx = np.where(non_bg_max >= 0.12)[0]
+        print(f"\nHard-Negative Mining (80ms stream): scanned {len(stream_neg_embs)} steps, mined {len(hard_idx)} false-trigger spikes.")
+        if len(hard_idx) > 0:
+            hard_embs = stream_neg_embs[hard_idx]
+            # Repeat mined hard negatives twice so optimizer cleanly crushes those decision boundary leaks
+            x_train_p2 = np.concatenate([x_train, hard_embs, hard_embs], axis=0)
+            y_train_p2 = np.concatenate([y_train, np.zeros(len(hard_embs) * 2, dtype=np.int64)], axis=0)
+            print("--- Phase 2 Hard-Negative Fine-tuning ---")
+            _run_training_phase(x_train_p2, y_train_p2, epochs=max(10, args.epochs - args.epochs // 2), lr=8e-4, model_obj=model)
 
     with torch.no_grad():
-        val_probs = model(x_val_t).numpy()
+        val_probs_t, _ = model(torch.from_numpy(x_val))
+        val_probs = val_probs_t.numpy()
         val_preds = np.argmax(val_probs, axis=1)
 
     print("\nValidation breakdown by class:")
@@ -559,6 +710,15 @@ def train_and_export(args: argparse.Namespace) -> None:
         if np.any(mask):
             acc = float(np.mean(val_preds[mask] == idx))
             print(f"  {name:<20} acc={acc * 100:5.1f}% (n={int(mask.sum())})")
+
+    if len(stream_neg_embs) > 0:
+        with torch.no_grad():
+            final_probs, final_sims = model(torch.from_numpy(stream_neg_embs))
+            fp_arr = final_probs.numpy()[:, 1:]
+            sim_arr = final_sims.numpy()[:, 1:]
+            max_prob = float(np.max(fp_arr))
+            gated_hits = int(np.sum((fp_arr >= 0.80) & (sim_arr >= 0.38)))
+            print(f"80ms Stream Audit (BG+Wind, {len(stream_neg_embs)} steps): max_cmd_prob={max_prob:.3f}, gated_hits={gated_hits}")
 
     export_dir = Path(args.export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -571,22 +731,29 @@ def train_and_export(args: argparse.Namespace) -> None:
         dummy_input,
         str(head_onnx_path),
         input_names=["embeddings"],
-        output_names=["probabilities"],
-        dynamic_axes={"embeddings": {0: "batch"}, "probabilities": {0: "batch"}},
+        output_names=["probabilities", "similarities"],
+        dynamic_axes={
+            "embeddings": {0: "batch"},
+            "probabilities": {0: "batch"},
+            "similarities": {0: "batch"},
+        },
         opset_version=17,
         dynamo=False,
     )
 
-    # Verify ONNX output matches PyTorch output
+    # Verify ONNX outputs match PyTorch outputs
     ort_sess = ort.InferenceSession(str(head_onnx_path), providers=["CPUExecutionProvider"])
-    ort_out = ort_sess.run(None, {"embeddings": x_val[:4]})[0]
-    torch_out = model(torch.from_numpy(x_val[:4])).detach().numpy()
-    max_diff = float(np.max(np.abs(ort_out - torch_out)))
+    ort_probs, ort_sims = ort_sess.run(None, {"embeddings": x_val[:4]})
+    torch_probs, torch_sims = model(torch.from_numpy(x_val[:4]))
+    max_diff = max(
+        float(np.max(np.abs(ort_probs - torch_probs.detach().numpy()))),
+        float(np.max(np.abs(ort_sims - torch_sims.detach().numpy()))),
+    )
     print(f"\nExported ONNX verified (max diff vs PyTorch = {max_diff:.2e}): {head_onnx_path}")
 
     metadata = {
         "sample_rate": SAMPLE_RATE,
-        "step_samples": 1280,
+        "step_samples": STEP_SAMPLES,
         "mel_overlap_samples": 480,
         "mel_context_frames": MEL_CONTEXT_FRAMES,
         "mel_step_frames": MEL_STEP_FRAMES,
@@ -594,7 +761,8 @@ def train_and_export(args: argparse.Namespace) -> None:
         "embedding_dim": EMB_DIM,
         "labels": labels,
         "thresholds": {name: default_threshold_for(name) for name in labels if name != "background"},
-        "consecutive_hits": {name: (2 if name in ("lockdown", "lock_screen") else 1) for name in labels if name != "background"},
+        "min_similarities": min_cmd_sim,
+        "consecutive_hits": {name: (3 if name in ("lockdown", "lock_screen") else 2) for name in labels if name != "background"},
     }
     labels_json_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
