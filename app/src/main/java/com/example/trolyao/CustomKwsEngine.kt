@@ -291,9 +291,13 @@ class CustomKwsEngine(
                 SherpaVoiceEngine.DebugState.lastTranscript =
                     "${decision.topLabel} (${"%.2f".format(decision.topScore)})"
 
+                if (decision.topLabel != "background" && decision.topScore >= 0.40f) {
+                    Log.d(TAG, "Candidate ${decision.topLabel} score=${"%.3f".format(decision.topScore)}")
+                }
+
                 val intent = decision.triggeredIntent
                 if (intent != null) {
-                    SherpaVoiceEngine.DebugState.lastOutcome = "KWS: $intent"
+                    SherpaVoiceEngine.DebugState.lastOutcome = "KWS: $intent (${"%.2f".format(decision.topScore)})"
                     Log.i(TAG, "Triggered custom command=$intent score=${"%.3f".format(decision.topScore)}")
                     listener.onIntentDetected(intent, decision.topLabel)
                 }

@@ -1,0 +1,19 @@
+{
+  "sample_rate": 16000,
+  "step_samples": 1280,
+  "mel_overlap_samples": 480,
+  "mel_context_frames": 76,
+  "mel_step_frames": 8,
+  "embedding_seq_len": 16,
+  "embedding_dim": 96,
+  "labels": [
+    "background",
+    "lockdown"
+  ],
+  "thresholds": {
+    "lockdown": 0.92
+  },
+  "consecutive_hits": {
+    "lockdown": 2
+  }
+}
