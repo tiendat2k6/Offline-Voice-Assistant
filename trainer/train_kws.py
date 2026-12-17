@@ -606,7 +606,8 @@ def train_and_export(args: argparse.Namespace) -> None:
         bg_c_norm = bg_c / (np.linalg.norm(bg_c, axis=1, keepdims=True) + 1e-6)
         bg_max_sim = float(np.percentile(bg_c_norm @ proto, 99)) if len(bg_c_norm) else 0.35
         cmd_low_sim = float(np.percentile(cls_norm @ proto, 5))
-        min_cmd_sim[name] = round(max(0.32, min(0.55, (bg_max_sim + cmd_low_sim) * 0.5)), 3)
+        val floorSim = if (name == "lockdown") 0.46 else 0.34
+        min_cmd_sim[name] = round(max(floorSim, min(0.56, (bg_max_sim + cmd_low_sim) * 0.5)), 3)
         print(f"  OOD prototype [{name}]: cmd_p5={cmd_low_sim:.3f}, bg_p99={bg_max_sim:.3f} -> gate={min_cmd_sim[name]}")
 
     # Build dense 80ms stream cache from background + wind for Hard-Negative Mining
@@ -762,7 +763,7 @@ def train_and_export(args: argparse.Namespace) -> None:
         "labels": labels,
         "thresholds": {name: default_threshold_for(name) for name in labels if name != "background"},
         "min_similarities": min_cmd_sim,
-        "consecutive_hits": {name: (3 if name in ("lockdown", "lock_screen") else 2) for name in labels if name != "background"},
+        "consecutive_hits": {name: (4 if name == "lockdown" else (3 if name == "lock_screen" else 2)) for name in labels if name != "background"},
     }
     labels_json_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 

@@ -58,6 +58,11 @@ class AssistantService : AccessibilityService() {
 
     // Biến trạng thái kiểm tra blackout_node.py
     private var isBlackoutRunning = false
+    private val blackoutEndRunnable = Runnable {
+        speak("Your mind is now optimized, sir.")
+        isBlackoutRunning = false
+        triggerPhoneBlackout(false)
+    }
 
     // --- 1. TÍNH NĂNG ĐIỀU KHIỂN QUA THÔNG BÁO ---
     private val notificationReceiver = object : BroadcastReceiver() {
@@ -84,6 +89,13 @@ class AssistantService : AccessibilityService() {
                     isFlashOn = false
                     flashHandler.removeCallbacksAndMessages(null)
                     Log.d("JARVIS_DEBUG", "Front Light đã đóng thủ công, đồng bộ isFlashOn = false")
+                }
+                BlackoutActivity.ACTION_ABORT_BLACKOUT_TEST -> {
+                    handler.removeCallbacks(blackoutEndRunnable)
+                    isBlackoutRunning = false
+                    isLocked = false
+                    blackoutEndMs = 0L
+                    Log.d("JARVIS_DEBUG", "Đã thoát Blackout bằng nút Test.")
                 }
                 VoiceSampleRecorderActivity.ACTION_RECORDER_STATE -> {
                     val recording = intent.getBooleanExtra(VoiceSampleRecorderActivity.EXTRA_RECORDING, false)
@@ -149,6 +161,7 @@ class AssistantService : AccessibilityService() {
         val filter = IntentFilter().apply {
             addAction("ACTION_TOGGLE_JARVIS")
             addAction(FrontLightActivity.ACTION_FRONT_LIGHT_CLOSED)
+            addAction(BlackoutActivity.ACTION_ABORT_BLACKOUT_TEST)
             addAction(VoiceSampleRecorderActivity.ACTION_RECORDER_STATE)
         }
 
@@ -305,15 +318,8 @@ class AssistantService : AccessibilityService() {
         triggerPhoneBlackout(true)
 
         // --- HẸN GIỜ 10 PHÚT (600.000 ms) ---
-        handler.postDelayed({
-            speak("Your mind is now optimized, sir.")
-
-            isBlackoutRunning = false
-
-            // Giải phóng điện thoại sau 10 phút
-            triggerPhoneBlackout(false)
-
-        }, 600000L)
+        handler.removeCallbacks(blackoutEndRunnable)
+        handler.postDelayed(blackoutEndRunnable, 600000L)
 
 
         if (PC_COMMAND_URL.contains("da-an-roi-nha")) {
