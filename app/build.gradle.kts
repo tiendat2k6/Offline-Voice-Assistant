@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -25,6 +27,16 @@ android {
         ndk {
             abiFilters.add("arm64-v8a")
         }
+
+        val properties = Properties()
+        val localPropertiesFile = project.rootProject.file("local.properties")
+        if (localPropertiesFile.exists()) {
+            properties.load(localPropertiesFile.inputStream())
+        }
+        val authToken = properties.getProperty("JARVIS_AUTH_TOKEN") ?: ""
+        val pcUrl = properties.getProperty("JARVIS_PC_URL") ?: "https://da-an-roi-nha.hihi"
+        buildConfigField("String", "AUTH_TOKEN", "\"$authToken\"")
+        buildConfigField("String", "PC_COMMAND_URL", "\"$pcUrl\"")
     }
 
     buildTypes {

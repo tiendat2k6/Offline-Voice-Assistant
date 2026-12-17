@@ -34,6 +34,12 @@ class NotificationService : NotificationListenerService() {
         return Pair(input, hasAccent)
     }
 
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        JarvisVoice.init(applicationContext) {}
+        Log.d("JARVIS_DEBUG", "NotificationService connected.")
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         // Kiểm tra nếu gói dữ liệu bị rỗng
         val notification = sbn?.notification ?: return

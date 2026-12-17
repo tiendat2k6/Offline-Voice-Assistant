@@ -61,15 +61,21 @@ object JarvisVoice {
 //                Log.i("JARVIS", "Voice: ${voice.name} | Locale: ${voice.locale} | Quality: ${voice.quality} | IsNetwork: ${voice.isNetworkConnectionRequired}")
 //            }
 
-            // Cache lại để dùng ngay lập tức, không tốn thời gian tìm kiếm
-            engVoice = voices.find { it.name == "en-gb-x-gba-local" }
-            vieVoice = voices.find { it.name == "vi-vn-x-vic-local" }
+            // Cache lại để dùng ngay lập tức, có fallback nếu máy mới chưa tải đúng gói giọng
+            engVoice = voices?.find { it.name == "en-gb-x-gba-local" }
+                ?: voices?.firstOrNull { it.locale.language == "en" && !it.isNetworkConnectionRequired }
+                ?: voices?.firstOrNull { it.locale.language == "en" }
+
+            vieVoice = voices?.find { it.name == "vi-vn-x-vic-local" }
+                ?: voices?.firstOrNull { it.locale.language == "vi" && !it.isNetworkConnectionRequired }
+                ?: voices?.firstOrNull { it.locale.language == "vi" }
 
             // nếu không tìm thấy voice cụ thể, set Locale làm backup
-            if (engVoice == null) language = Locale.UK
-            if (vieVoice == null) language = Locale.forLanguageTag("vi-VN")
-
-            voice = engVoice ?: voice
+            if (engVoice != null) {
+                voice = engVoice
+            } else {
+                language = Locale.UK
+            }
 
 //            setPitch(0.92f)
 //            setSpeechRate(1.0f)
@@ -125,18 +131,20 @@ object JarvisVoice {
     }
 
     fun speakHybrid(englishPart: String, vietnamesePart: String, onComplete: (() -> Unit)? = null) {
+        if (!isReady) return
         tts?.apply {
             // đọc phần đầu bằng tiếng anh
+            if (engVoice != null) voice = engVoice else language = Locale.UK
             speak(englishPart, isInterrupt = false)
 
             // set giọng việt và xếp hàng đọc tiếp ngay lập tức kèm callback khi kết thúc toàn bộ
             setSpeechRate(1.07f) // tăng tốc tiếng việt.
-            voice = vieVoice
+            if (vieVoice != null) voice = vieVoice else language = Locale.forLanguageTag("vi-VN")
             speak(vietnamesePart, isInterrupt = false, onComplete = onComplete)
 
             // set lại giọng anh cho những câu nói khác.
             setSpeechRate(1.0f) // reset lại tốc độ
-            voice = engVoice
+            if (engVoice != null) voice = engVoice else language = Locale.UK
         }
     }
 

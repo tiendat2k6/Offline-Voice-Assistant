@@ -83,12 +83,13 @@ class MainActivity : AppCompatActivity() {
         // Nút bấm
         val btnSetup = createCyberButton("INITIALIZE PERMISSIONS", "#00FFFF")
         val btnStop = createCyberButton("ACCESSIBILITY INTERFACE", "#00FFFF")
+        val btnNotify = createCyberButton("NOTIFICATION ACCESS", "#00FFFF")
 
         // khoảng trắng giữa các nút
         val params = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, // rộng hết màn hình
             LinearLayout.LayoutParams.WRAP_CONTENT // chiều cao sẽ được thay đổi theo nội dung
-        ). apply { setMargins(0, 50, 0, 50) }
+        ).apply { setMargins(0, 32, 0, 32) }
 
 
         // Logic xử lý
@@ -103,12 +104,17 @@ class MainActivity : AppCompatActivity() {
             startActivity(intent)
         }
 
+        btnNotify.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }
+
 
         // Add views
         mainLayout.addView(txtTitle)
         mainLayout.addView(txtStatus)
         mainLayout.addView(btnSetup, params)
         mainLayout.addView(btnStop, params)
+        mainLayout.addView(btnNotify, params)
 
         setContentView(mainLayout)
 
@@ -160,28 +166,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkAllPermissions() {
-
-        // 2. Quyền Ghi âm
+        val missing = mutableListOf<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 101)
-            return
+            missing.add(Manifest.permission.RECORD_AUDIO)
         }
-
-        // 3. Quyền Camera (Để bật đèn Flash)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 104)
+            missing.add(Manifest.permission.CAMERA)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 100)
             return
         }
 
-        // 4. Quyền Thông báo (Android 13+)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 102)
-                return
-            }
-        }
-
-        // 5. Quyền Vẽ đè (Overlay)
         if (!Settings.canDrawOverlays(this)) {
             Toast.makeText(this, "Cấp quyền hiển thị trên ứng dụng khác", Toast.LENGTH_SHORT).show()
             val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
@@ -190,5 +192,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         Toast.makeText(this, "ĐÃ ĐỦ QUYỀN! HÃY BẬT SERVICE.", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 100) {
+            if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
+                checkAllPermissions()
+            } else {
+                Toast.makeText(this, "Cần cấp đủ quyền Micro/Thông báo để Jarvis hoạt động.", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 }

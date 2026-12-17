@@ -1,5 +1,6 @@
 package com.example.trolyao
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.app.Notification
 import android.app.NotificationChannel
@@ -9,6 +10,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.hardware.camera2.CameraManager
 import android.os.Build
 import android.os.Bundle
@@ -17,8 +20,6 @@ import android.os.Looper
 import android.os.PowerManager
 import android.speech.tts.TextToSpeech
 import android.util.Log
-import android.view.View
-import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -27,14 +28,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.Calendar
 
-import android.graphics.Color
-import android.graphics.PixelFormat
 import android.view.KeyEvent
 
-import android.view.Gravity
-import android.widget.FrameLayout
-import android.widget.TextView
-import android.speech.tts.UtteranceProgressListener
 import com.example.trolyao.JarvisVoice.speak
 
 
@@ -55,15 +50,11 @@ class AssistantService : AccessibilityService() {
 
     private val flashHandler = Handler(Looper.getMainLooper())
 
-    private val PC_COMMAND_URL = "https://da-an-roi-nha.hihi" // Domain Ngrok
-    private val AUTH_TOKEN = "Da an roi nhe , hehe ngu gi ma up len github :)" // Mã token bí mật
+    private val PC_COMMAND_URL = BuildConfig.PC_COMMAND_URL
+    private val AUTH_TOKEN = BuildConfig.AUTH_TOKEN
 
-    private var windowManager: WindowManager? = null
-    private var blueScreenView: FrameLayout? = null
     private var isLocked = false
-
-    // quản lý View mặt trước
-    private var frontLightView: FrameLayout? = null
+    private var blackoutEndMs = 0L
 
     // Biến trạng thái kiểm tra blackout_node.py
     private var isBlackoutRunning = false
@@ -71,21 +62,28 @@ class AssistantService : AccessibilityService() {
     // --- 1. TÍNH NĂNG ĐIỀU KHIỂN QUA THÔNG BÁO ---
     private val notificationReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == "ACTION_TOGGLE_JARVIS") {
-                isPaused = !isPaused
-                voiceEngine?.isPaused = isPaused
-                updateNotification()
-                if (isPaused) {
-                    speak("Entering hibernate mode.")
-                    Log.d("JARVIS_DEBUG", "Hệ thống tạm dừng (Sleep)")
-                } else {
-                    val report = "<speak>" +
-                            "Neural link established. " +
-                            "<prosody rate='1.2'>How can I help you, Sir?</prosody> " +
-                        "</speak>"
+            when (intent?.action) {
+                "ACTION_TOGGLE_JARVIS" -> {
+                    isPaused = !isPaused
+                    voiceEngine?.isPaused = isPaused
+                    updateNotification()
+                    if (isPaused) {
+                        speak("Entering hibernate mode.")
+                        Log.d("JARVIS_DEBUG", "Hệ thống tạm dừng (Sleep)")
+                    } else {
+                        val report = "<speak>" +
+                                "Neural link established. " +
+                                "<prosody rate='1.2'>How can I help you, Sir?</prosody> " +
+                            "</speak>"
 
-                    speak(report)
-                    Log.d("JARVIS_DEBUG", "Hệ thống hoạt động trở lại")
+                        speak(report)
+                        Log.d("JARVIS_DEBUG", "Hệ thống hoạt động trở lại")
+                    }
+                }
+                FrontLightActivity.ACTION_FRONT_LIGHT_CLOSED -> {
+                    isFlashOn = false
+                    flashHandler.removeCallbacksAndMessages(null)
+                    Log.d("JARVIS_DEBUG", "Front Light đã đóng thủ công, đồng bộ isFlashOn = false")
                 }
             }
         }
@@ -103,19 +101,37 @@ class AssistantService : AccessibilityService() {
         // 1. PHẢI GỌI HÀM NÀY ĐẦU TIÊN ĐỂ MỞ CỔNG THÔNG BÁO
         createNotificationChannel()
 
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
 
-        // 2. BIẾN JARVIS THÀNH FOREGROUND SERVICE ĐỂ KHÔNG BỊ DIỆT
-        // Điều này sẽ hiện cái thông báo "Jarvis is listening..." lên ngay lập tức
-        startForeground(NOTIFICATION_ID, buildNotification())
-
-        initVoiceEngine() // Jarvis sẽ bắt đầu nghe ngay khi Silero VAD + Moonshine load xong
+        // 2. Android 14-16 yêu cầu quyền RECORD_AUDIO đã được cấp trước khi startForeground(microphone)
+        if (hasMicPerm) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    buildNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, buildNotification())
+            }
+            initVoiceEngine() // Jarvis sẽ bắt đầu nghe ngay khi Silero VAD + Zipformer-VI load xong
+        } else {
+            SherpaVoiceEngine.DebugState.engineStatus = "WAITING MIC PERMISSION"
+            Log.w("JARVIS_DEBUG", "Chưa có quyền RECORD_AUDIO, bỏ qua startForeground(microphone).")
+        }
 
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Jarvis::WakeLock")
         wakeLock?.acquire()
 
         cameraManager = getSystemService(CAMERA_SERVICE) as CameraManager
-        val filter = IntentFilter("ACTION_TOGGLE_JARVIS")
+        val filter = IntentFilter().apply {
+            addAction("ACTION_TOGGLE_JARVIS")
+            addAction(FrontLightActivity.ACTION_FRONT_LIGHT_CLOSED)
+        }
 
         ContextCompat.registerReceiver(
             this,
@@ -141,6 +157,7 @@ class AssistantService : AccessibilityService() {
 
 
     private fun initVoiceEngine() {
+        voiceEngine?.stop()
         voiceEngine = SherpaVoiceEngine(applicationContext.assets, object : SherpaVoiceEngine.Listener {
             override fun onEngineReady() {
                 Log.d("JARVIS_DEBUG", "Hệ thống Silero VAD + Moonshine Base Ready.")
@@ -165,10 +182,10 @@ class AssistantService : AccessibilityService() {
             "time" -> readCurrentTimePro()
 
             "light" -> {
-                isFlashOn = !isFlashOn
-                toggleFrontLight(isFlashOn)
+                val targetState = !isFlashOn
+                toggleFrontLight(targetState)
 
-                val response = if (isFlashOn) {
+                val response = if (targetState) {
                     "Engaging optical matrix, Sir." // Đang kích hoạt ma trận quang học
                 } else {
                     "Primary array offline."       // Mảng sơ cấp đã ngoại tuyến
@@ -194,66 +211,21 @@ class AssistantService : AccessibilityService() {
         }
     }
 
-    // --- Black Out trên redmi 9t: VẼ ĐÈ MÀN HÌNH ---
+    // --- Black Out trên điện thoại: dùng Activity riêng để tránh ColorOS chặn overlay đen ---
     fun triggerPhoneBlackout(enable: Boolean) {
         isLocked = enable
         if (enable) {
-            if (blueScreenView != null) return
-
-            windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-
-            blueScreenView = FrameLayout(this).apply {
-                setBackgroundColor(Color.BLACK) // Nền đen làm nổi bật ánh sáng xanh
-                isFocusable = true
-                isFocusableInTouchMode = true
-
-                // FIX LỖI 266: Thêm performClick để Android không báo lỗi vàng nữa
-                setOnTouchListener { v, _ ->
-                    v.performClick()
-                    true // Nuốt sạch cú chạm/vuốt
-                }
+            val durationMs = 600_000L
+            blackoutEndMs = System.currentTimeMillis() + durationMs
+            val intent = Intent(this, BlackoutActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra(BlackoutActivity.EXTRA_DURATION_MS, durationMs)
             }
-
-            // TextView: Chữ xanh Neon + Phát sáng xanh Neon
-            val textView = TextView(this).apply {
-                text = "PNM"
-                textSize = 100f
-                setTextColor(Color.parseColor("#39FF14"))
-
-                // 1. Dùng font Sans-Serif mặc định (không phải condensed) để chữ rộng hơn
-                typeface = android.graphics.Typeface.create(android.graphics.Typeface.SANS_SERIF, android.graphics.Typeface.BOLD)
-
-                // 2. GIÃN CHỮ RỘNG RA (Positive Letter Spacing): Tạo cảm giác cao cấp và hiện đại
-                letterSpacing = 0.25f
-
-                gravity = Gravity.CENTER
-                setShadowLayer(35f, 0f, 0f, Color.parseColor("#39FF14"))
-            }
-
-            blueScreenView?.addView(textView, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
-
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                        WindowManager.LayoutParams.FLAG_FULLSCREEN or
-                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or // Đè Lockscreen
-                        WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD, // or // Khóa phím
-//                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-                PixelFormat.TRANSLUCENT
-            )
-
-            // Tràn qua tai thỏ Redmi 9T
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            }
-
-            windowManager?.addView(blueScreenView, params)
+            startActivity(intent)
         } else {
-            blueScreenView?.let { windowManager?.removeView(it); blueScreenView = null }
-
-            performLock()  // KHÓA MÁY: Ép Android quay về Lockscreen
+            blackoutEndMs = 0L
+            sendBroadcast(Intent(BlackoutActivity.ACTION_CLOSE_BLACKOUT).setPackage(packageName))
+            performLock() // KHÓA MÁY: Ép Android quay về Lockscreen
         }
     }
 
@@ -305,7 +277,12 @@ class AssistantService : AccessibilityService() {
         }, 600000L)
 
 
-        // Chạy trong luồng phụ để tránh treo app trên Redmi 9T
+        if (PC_COMMAND_URL.contains("da-an-roi-nha")) {
+            Log.i("JARVIS_DEBUG", "PC_COMMAND_URL chưa cấu hình, bỏ qua lệnh khóa PC từ xa.")
+            return
+        }
+
+        // Chạy trong luồng phụ để tránh treo app
         Thread {
             try {
                 val url = java.net.URL(PC_COMMAND_URL)
@@ -436,85 +413,45 @@ class AssistantService : AccessibilityService() {
     }
 
     private fun toggleFrontLight(status: Boolean) {
-        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-
         if (status) {
-            if (frontLightView != null) return // Đã bật rồi thì thôi
+            if (isFlashOn) return
+            isFlashOn = true
 
-            // Thay Color.WHITE bằng màu Ice Blue hiện đại
-            frontLightView = FrameLayout(this).apply {
-                setBackgroundColor(Color.parseColor("#F0F8FF"))
-                alpha = 0f // Bắt đầu từ trong suốt
-                animate().alpha(1f).setDuration(2000).start() // Hiện dần lên trong 2s
+            // Đảm bảo màn hình bật sáng nếu lệnh được gọi lúc máy đang tắt màn hình
+            @Suppress("DEPRECATION")
+            val screenWake = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "Jarvis::FrontLightWake"
+            )
+            screenWake.acquire(3000L)
+
+            val intent = Intent(this, FrontLightActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
+            startActivity(intent)
+            Log.d("JARVIS_DEBUG", "Front Light Activity Activated at Max Brightness")
 
-            // 2. Thiết lập LayoutParams để đè toàn màn hình và đẩy độ sáng
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                        WindowManager.LayoutParams.FLAG_FULLSCREEN or
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or // Giữ màn hình luôn sáng
-                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or   // <--- QUAN TRỌNG: Tự bật màn hình
-                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED, // <--- QUAN TRỌNG: Hiện đè lockscreen
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                // Đẩy độ sáng màn hình lên mức cao nhất (1.0f)
-                screenBrightness = 1.0f
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            flashHandler.removeCallbacksAndMessages(null)
+            flashHandler.postDelayed({
+                if (isFlashOn) {
+                    JarvisVoice.speak("Safety timeout reached. Disengaging lighting systems.") {
+                        toggleFrontLight(false)
+                    }
                 }
-            }
-
-            try {
-                wm.addView(frontLightView, params)
-                isFlashOn = true
-                Log.d("JARVIS_DEBUG", "Front Light Activated at Max Brightness")
-
-                // 3. Logic Timeout 60s
-                flashHandler.removeCallbacksAndMessages(null)
-                flashHandler.postDelayed({
-                    if (isFlashOn) {
-                        JarvisVoice.speak("Safety timeout reached. Disengaging lighting systems.") {
-                            toggleFrontLight(false)
-                        }
-                    }
-                }, 60000L)
-            } catch (e: Exception) {
-                Log.e("JARVIS_DEBUG", "Lỗi bật đèn trước: ${e.message}")
-            }
-
+            }, 60000L)
         } else {
-            // TẮT ĐÈN: Giảm độ sáng từ từ rồi mới gỡ View
-            frontLightView?.let { view ->
-                view.animate()
-                    .alpha(0f) // Giảm độ trong suốt về 0
-                    .setDuration(2000) // Thời gian giảm
-                    .withEndAction {
-                        performLock() // khoá màn hình (tắt đèn ngay lập tức)
-                        // Sau khi chạy xong hiệu ứng thì mới xóa View
-                        try {
-                            if (view.isAttachedToWindow) {
-                                wm.removeView(view)
-                            }
-                        } catch (e: Exception) {
-                            Log.e("JARVIS_DEBUG", "Lỗi khi gỡ View: ${e.message}")
-                        }
-                        frontLightView = null
-                    }
-                    .start()
-            }
-
             isFlashOn = false
             Log.d("JARVIS_DEBUG", "Front Light Deactivating (Fading out...)")
             flashHandler.removeCallbacksAndMessages(null)
+            sendBroadcast(Intent(FrontLightActivity.ACTION_CLOSE_FRONT_LIGHT).setPackage(packageName))
+            flashHandler.postDelayed({ performLock() }, 2000L)
         }
     }
 
     // chào lần cuối trước khi bị android giết
     override fun onUnbind(intent: Intent?): Boolean {
+        voiceEngine?.stop()
+        voiceEngine = null
         val goodbyeReport = "<speak>" +
                 "<prosody pitch='-10%' rate='0.95'><emphasis level='strong'>Jarvis</emphasis> offline.</prosody>" +
                 "<break time='500ms'/>" +
@@ -536,6 +473,18 @@ class AssistantService : AccessibilityService() {
         super.onDestroy()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (isLocked && event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val pkg = event.packageName?.toString()
+            if (pkg != null && pkg != packageName) {
+                val remaining = (blackoutEndMs - System.currentTimeMillis()).coerceAtLeast(1000L)
+                val intent = Intent(this, BlackoutActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    putExtra(BlackoutActivity.EXTRA_DURATION_MS, remaining)
+                }
+                startActivity(intent)
+            }
+        }
+    }
     override fun onInterrupt() {}
 }
