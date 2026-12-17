@@ -22,6 +22,9 @@ class VoiceCommandParserTest {
         assertEquals(VoiceCommandParser.Result.IntentMatched("trigger_relax"), VoiceCommandParser.parse("bật chế độ nghỉ ngơi"))
         assertEquals(VoiceCommandParser.Result.IntentMatched("trigger_relax"), VoiceCommandParser.parse("chế độ giải lao"))
 
+        assertEquals(VoiceCommandParser.Result.IntentMatched("lockdown"), VoiceCommandParser.parse("đóng băng hệ thống"))
+        assertEquals(VoiceCommandParser.Result.IntentMatched("lockdown"), VoiceCommandParser.parse("cách ly hệ thống"))
+        assertEquals(VoiceCommandParser.Result.IntentMatched("lockdown"), VoiceCommandParser.parse("phong tỏa hệ thống"))
         assertEquals(VoiceCommandParser.Result.IntentMatched("lockdown"), VoiceCommandParser.parse("kích hoạt giao thức bảo mật"))
         assertEquals(VoiceCommandParser.Result.IntentMatched("lockdown"), VoiceCommandParser.parse("kích hoạt chế độ cách ly"))
         assertEquals(VoiceCommandParser.Result.IntentMatched("lockdown"), VoiceCommandParser.parse("kích hoạt giao thức phong tỏa"))

@@ -18,6 +18,9 @@ object VoiceCommandParser {
 
     private val PHRASE_RULES: List<Pair<String, List<List<String>>>> = listOf(
         "lockdown" to listOf(
+            listOf("dong", "bang", "he", "thong"),
+            listOf("cach", "ly", "he", "thong"),
+            listOf("phong", "toa", "he", "thong"),
             listOf("kich", "hoat", "giao", "thuc", "bao", "mat"),
             listOf("kich", "hoat", "che", "do", "cach", "ly"),
             listOf("kich", "hoat", "giao", "thuc", "khan", "cap"),

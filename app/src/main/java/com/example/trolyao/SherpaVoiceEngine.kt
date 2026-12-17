@@ -5,6 +5,7 @@ import android.content.res.AssetManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.NoiseSuppressor
 import android.os.Process
 import android.util.Log
 import com.k2fsa.sherpa.onnx.FeatureConfig
@@ -41,10 +42,14 @@ class SherpaVoiceEngine(
         private const val ASR_DIR = "sherpa-onnx-zipformer-vi-30M-int8-2026-02-09"
 
         private const val VAD_FIXED_GAIN = 2.5f
-        private const val TARGET_SEGMENT_RMS = 0.09f
-        private const val MIN_SEGMENT_RMS = 0.0040f
+        private const val TARGET_SEGMENT_RMS = 0.12f
+        private const val MIN_SEGMENT_RMS = 0.0012f
         private const val MIN_SEGMENT_SAMPLES = SAMPLE_RATE / 5 // 200ms
-        private const val LEADING_SILENCE_SAMPLES = SAMPLE_RATE / 8 // 125ms silence pad for Moonshine encoder
+        private const val PRE_ROLL_SAMPLES = (SAMPLE_RATE * 6) / 10 // 600ms real audio pre-roll
+        private const val POST_ROLL_SAMPLES = (SAMPLE_RATE * 15) / 100 // 150ms tail margin
+        private const val RING_BUFFER_CAPACITY = SAMPLE_RATE * 10 // 10s circular clean PCM history
+        private const val LEADING_SILENCE_SAMPLES = SAMPLE_RATE / 8 // 125ms silence pad
+        private const val ZERO_MIC_FALLBACK_FRAMES = 20 // ~640ms zero frames triggers fallback to MIC
     }
 
     object DebugState {
@@ -59,6 +64,8 @@ class SherpaVoiceEngine(
     private var vad: Vad? = null
     private var recognizer: OfflineRecognizer? = null
     private var audioRecord: AudioRecord? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var currentSourceLabel: String = "NONE"
 
     private var audioThread: Thread? = null
     private var decoderThread: Thread? = null
@@ -108,6 +115,7 @@ class SherpaVoiceEngine(
             decoderThread?.join(500)
         } catch (_: InterruptedException) {
         }
+        releaseNoiseSuppressor()
         audioRecord?.release()
         audioRecord = null
         vad?.release()
@@ -119,9 +127,9 @@ class SherpaVoiceEngine(
     private fun initModels() {
         val sileroConfig = SileroVadModelConfig(
             model = SILERO_VAD_MODEL,
-            threshold = 0.28f,
-            minSilenceDuration = 0.32f,
-            minSpeechDuration = 0.22f,
+            threshold = 0.25f,
+            minSilenceDuration = 0.50f,
+            minSpeechDuration = 0.08f,
             windowSize = WINDOW_SIZE,
             maxSpeechDuration = 6.0f
         )
@@ -145,7 +153,7 @@ class SherpaVoiceEngine(
             modelingUnit = "bpe",
             bpeVocab = "$ASR_DIR/bpe.vocab",
             modelType = "transducer",
-            numThreads = 4,
+            numThreads = 2,
             debug = false,
             provider = "cpu"
         )
@@ -155,14 +163,22 @@ class SherpaVoiceEngine(
             decodingMethod = "modified_beam_search",
             maxActivePaths = 4,
             hotwordsFile = "$ASR_DIR/hotwords.txt",
-            hotwordsScore = 2.2f
+            hotwordsScore = 1.5f
         )
         recognizer = OfflineRecognizer(assetManager, recognizerConfig)
-        Log.d(TAG, "Silero VAD & Zipformer-VI 30M (hotwords) initialized successfully.")
+        Log.d(TAG, "Silero VAD & Zipformer-VI 30M (hotwords=1.5) initialized successfully.")
+    }
+
+    private fun releaseNoiseSuppressor() {
+        try {
+            noiseSuppressor?.release()
+        } catch (_: Exception) {
+        }
+        noiseSuppressor = null
     }
 
     @SuppressLint("MissingPermission")
-    private fun createAudioRecord(): AudioRecord {
+    private fun createAudioRecord(preferMicFallback: Boolean = false): AudioRecord {
         val minBytes = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -170,11 +186,16 @@ class SherpaVoiceEngine(
         ).coerceAtLeast(WINDOW_SIZE * 2)
         val bufferBytes = maxOf(minBytes * 4, SAMPLE_RATE * 2) // >= 1s ring buffer to avoid drops
 
-        // Prefer MIC so OPPO/ColorOS hardware pre-amp stays active (UNPROCESSED is often near-silent).
-        val sources = listOf(
-            MediaRecorder.AudioSource.MIC to "MIC",
-            MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_RECOGNITION"
-        )
+        // Prefer VOICE_RECOGNITION first (clean flat response, disables ColorOS camcorder AGC hiss),
+        // with automatic fallback to MIC if an OEM returns dead silence on VOICE_RECOGNITION.
+        val sources = if (preferMicFallback) {
+            listOf(MediaRecorder.AudioSource.MIC to "MIC")
+        } else {
+            listOf(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_RECOGNITION",
+                MediaRecorder.AudioSource.MIC to "MIC"
+            )
+        }
         for ((source, label) in sources) {
             val candidate = AudioRecord(
                 source,
@@ -184,24 +205,38 @@ class SherpaVoiceEngine(
                 bufferBytes
             )
             if (candidate.state == AudioRecord.STATE_INITIALIZED) {
-                DebugState.engineStatus = "READY ($label)"
-                Log.d(TAG, "AudioRecord initialized with source=$label, bufferBytes=$bufferBytes")
+                releaseNoiseSuppressor()
+                var nsActive = false
+                if (NoiseSuppressor.isAvailable()) {
+                    noiseSuppressor = NoiseSuppressor.create(candidate.audioSessionId)?.apply {
+                        enabled = true
+                        nsActive = enabled
+                    }
+                }
+                currentSourceLabel = label
+                DebugState.engineStatus = "READY ($label${if (nsActive) "+NS" else ""})"
+                Log.d(TAG, "AudioRecord initialized source=$label, ns=$nsActive, bufferBytes=$bufferBytes")
                 return candidate
             }
             candidate.release()
         }
-        throw IllegalStateException("Unable to initialize AudioRecord with MIC or VOICE_RECOGNITION")
+        throw IllegalStateException("Unable to initialize AudioRecord with VOICE_RECOGNITION or MIC")
     }
 
     private fun startAudioLoop() {
-        val recorder = createAudioRecord()
+        var recorder = createAudioRecord()
         audioRecord = recorder
 
         audioThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             val pcmBuffer = ShortArray(WINDOW_SIZE)
-            val floatFrame = FloatArray(WINDOW_SIZE)
+            val cleanFrame = FloatArray(WINDOW_SIZE)
+            val vadFrame = FloatArray(WINDOW_SIZE)
+            val silentFrame = FloatArray(WINDOW_SIZE)
+            val cleanRing = FloatArray(RING_BUFFER_CAPACITY)
+            var totalVadSamples = 0L
             var wasMutedByTts = false
+            var zeroFrameStreak = 0
             recorder.startRecording()
 
             while (isRunning) {
@@ -216,7 +251,15 @@ class SherpaVoiceEngine(
 
                 if (isPaused || JarvisVoice.isSpeakingOrCoolingDown(450L)) {
                     if (!wasMutedByTts) {
-                        vad?.reset()
+                        val activeVad = vad
+                        if (activeVad != null) {
+                            repeat(20) {
+                                writeToRing(cleanRing, totalVadSamples, silentFrame)
+                                activeVad.acceptWaveform(silentFrame)
+                                totalVadSamples += WINDOW_SIZE
+                            }
+                            activeVad.clear()
+                        }
                         segmentQueue.clear()
                         wasMutedByTts = true
                     }
@@ -224,18 +267,63 @@ class SherpaVoiceEngine(
                 }
                 wasMutedByTts = false
 
-                preprocessFrame(pcmBuffer, floatFrame)
+                val rawPeak = preprocessFrame(pcmBuffer, cleanFrame, vadFrame)
+                if (currentSourceLabel == "VOICE_RECOGNITION") {
+                    if (rawPeak < 1e-6f) {
+                        zeroFrameStreak++
+                        if (zeroFrameStreak >= ZERO_MIC_FALLBACK_FRAMES) {
+                            Log.w(TAG, "VOICE_RECOGNITION returned silence; switching to MIC")
+                            releaseNoiseSuppressor()
+                            try {
+                                recorder.stop()
+                            } catch (_: Exception) {
+                            }
+                            recorder.release()
+                            recorder = createAudioRecord(preferMicFallback = true)
+                            audioRecord = recorder
+                            recorder.startRecording()
+                            zeroFrameStreak = 0
+                            continue
+                        }
+                    } else {
+                        zeroFrameStreak = 0
+                    }
+                }
 
+                writeToRing(cleanRing, totalVadSamples, cleanFrame)
                 val activeVad = vad ?: break
-                activeVad.acceptWaveform(floatFrame)
+                activeVad.acceptWaveform(vadFrame)
+                totalVadSamples += WINDOW_SIZE
+
                 DebugState.vadActive = activeVad.isSpeechDetected()
 
                 while (!activeVad.empty()) {
                     val segment = activeVad.front()
                     activeVad.pop()
-                    if (segment.samples.size >= MIN_SEGMENT_SAMPLES && !segmentQueue.offer(segment.samples)) {
+                    val segStart = segment.start.toLong()
+                    val segEnd = segStart + segment.samples.size
+                    val extractStart = maxOf(0L, segStart - PRE_ROLL_SAMPLES)
+                    val extractEnd = minOf(totalVadSamples, segEnd + POST_ROLL_SAMPLES)
+                    val oldestAvailable = maxOf(0L, totalVadSamples - RING_BUFFER_CAPACITY)
+
+                    val cleanSamples = if (
+                        segStart >= 0 &&
+                        segEnd <= totalVadSamples &&
+                        extractStart >= oldestAvailable &&
+                        extractEnd > extractStart
+                    ) {
+                        sliceFromRing(cleanRing, extractStart, extractEnd)
+                    } else {
+                        segment.samples
+                    }
+
+                    Log.d(
+                        TAG,
+                        "VAD seg start=$segStart len=${segment.samples.size} (${segment.samples.size * 1000 / SAMPLE_RATE}ms) -> cleanWithPreRoll=${cleanSamples.size} (${cleanSamples.size * 1000 / SAMPLE_RATE}ms)"
+                    )
+                    if (cleanSamples.size >= MIN_SEGMENT_SAMPLES && !segmentQueue.offer(cleanSamples)) {
                         segmentQueue.poll()
-                        segmentQueue.offer(segment.samples)
+                        segmentQueue.offer(cleanSamples)
                     }
                 }
             }
@@ -252,9 +340,14 @@ class SherpaVoiceEngine(
                 }
                 if (!isRunning || isPaused) continue
 
-                val transcript = decodeSamples(normalizeUtterance(samples))
+                val normalized = normalizeUtterance(samples)
+                if (normalized.isEmpty()) {
+                    Log.d(TAG, "Segment skipped (too quiet < MIN_SEGMENT_RMS)")
+                    continue
+                }
+                val transcript = decodeSamples(normalized)
+                Log.d(TAG, "Transcript: \"$transcript\"")
                 if (transcript.isNotBlank()) {
-                    Log.d(TAG, "Transcript: \"$transcript\"")
                     handleTranscript(transcript)
                 }
             }
@@ -278,40 +371,61 @@ class SherpaVoiceEngine(
     }
 
     /**
-     * Removes DC bias and applies a constant, peak-safe gain (no per-frame AGC pumping)
-     * so whispers trigger Silero VAD without distorting syllable onsets.
+     * Produces un-distorted DC-removed PCM for the recognizer ring buffer and a fixed-gain copy
+     * strictly for Silero VAD so per-frame gain pumping never corrupts speech recognition.
      */
-    private fun preprocessFrame(pcm: ShortArray, out: FloatArray) {
+    private fun preprocessFrame(pcm: ShortArray, cleanOut: FloatArray, vadOut: FloatArray): Float {
         var sum = 0.0f
         for (i in pcm.indices) {
             val v = pcm[i] / 32768.0f
-            out[i] = v
+            cleanOut[i] = v
             sum += v
         }
         val mean = sum / pcm.size
 
         var sqSum = 0.0f
         var peak = 0.0f
-        for (i in out.indices) {
-            val centered = out[i] - mean
-            out[i] = centered
+        for (i in cleanOut.indices) {
+            val centered = (cleanOut[i] - mean).coerceIn(-1.0f, 1.0f)
+            cleanOut[i] = centered
             sqSum += centered * centered
             val absVal = kotlin.math.abs(centered)
             if (absVal > peak) peak = absVal
+            vadOut[i] = (centered * VAD_FIXED_GAIN).coerceIn(-1.0f, 1.0f)
         }
-        val rms = sqrt(sqSum / out.size)
-        val safeGain = if (peak > 1e-4f) minOf(VAD_FIXED_GAIN, 0.85f / peak) else VAD_FIXED_GAIN
+        val rms = sqrt(sqSum / cleanOut.size)
 
         DebugState.rms = rms
-        DebugState.gain = safeGain
+        DebugState.gain = VAD_FIXED_GAIN
+        return peak
+    }
 
-        for (i in out.indices) {
-            out[i] = out[i] * safeGain
+    private fun writeToRing(ring: FloatArray, startSampleIndex: Long, frame: FloatArray) {
+        val cap = ring.size
+        var idx = (startSampleIndex % cap).toInt()
+        for (s in frame) {
+            ring[idx] = s
+            idx++
+            if (idx == cap) idx = 0
         }
     }
 
+    private fun sliceFromRing(ring: FloatArray, startSampleIndex: Long, endSampleIndex: Long): FloatArray {
+        val count = (endSampleIndex - startSampleIndex).toInt()
+        if (count <= 0) return FloatArray(0)
+        val out = FloatArray(count)
+        val cap = ring.size
+        var idx = (startSampleIndex % cap).toInt()
+        for (i in 0 until count) {
+            out[i] = ring[idx]
+            idx++
+            if (idx == cap) idx = 0
+        }
+        return out
+    }
+
     /**
-     * Scales the whole utterance uniformly once so Moonshine sees consistent speech level
+     * Scales the whole utterance uniformly once so Zipformer sees consistent speech level
      * without intra-word distortion, and drops near-silent noise bursts before decoding.
      */
     private fun normalizeUtterance(samples: FloatArray): FloatArray {
@@ -325,8 +439,9 @@ class SherpaVoiceEngine(
         val rms = sqrt(sqSum / samples.size)
         if (rms < MIN_SEGMENT_RMS || peak < 1e-4f) return FloatArray(0)
 
-        val scale = minOf(TARGET_SEGMENT_RMS / rms, 0.75f / peak, 6.0f)
-        // Pad brief leading silence so Moonshine encoder doesn't clip word-initial phonemes.
+        val scale = minOf(TARGET_SEGMENT_RMS / rms, 0.80f / peak, 12.0f)
+        DebugState.gain = scale
+        Log.d(TAG, "Normalizing segment rms=${"%.5f".format(rms)} peak=${"%.4f".format(peak)} scale=${"%.2f".format(scale)}")
         val out = FloatArray(LEADING_SILENCE_SAMPLES + samples.size)
         for (i in samples.indices) {
             out[LEADING_SILENCE_SAMPLES + i] = (samples[i] * scale).coerceIn(-0.95f, 0.95f)
