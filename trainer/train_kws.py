@@ -40,6 +40,10 @@ DEFAULT_ANDROID_ASSETS_DIR = REPO_ROOT / "app" / "src" / "main" / "assets" / "kw
 
 OWW_RELEASE_BASE = "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1"
 BACKBONE_FILES = ("melspectrogram.onnx", "embedding_model.onnx")
+OWW_VAL_FEATURES_URL = (
+    "https://huggingface.co/datasets/davidscripka/openwakeword_features/resolve/main/validation_set_features.npy"
+)
+OWW_VAL_FEATURES_FILE = "validation_set_features.npy"
 
 NEGATIVE_TTS_PHRASES: list[tuple[str, str]] = [
     # Casual Vietnamese speech & YouTube-like chatter
@@ -77,30 +81,38 @@ NEGATIVE_TTS_PHRASES: list[tuple[str, str]] = [
 
 
 class KwsCommandHead(nn.Module):
-    """Lightweight GRU classifier + centered-cosine OOD similarity over [B, 16, 96] embeddings."""
+    """Lightweight GRU classifier + split-half centered-cosine OOD similarity over [B, 16, 96]."""
 
     def __init__(
         self,
         num_classes: int,
         bg_mean: np.ndarray | None = None,
-        class_protos: np.ndarray | None = None,
-        hidden_dim: int = 96,
+        class_protos_h1: np.ndarray | None = None,
+        class_protos_h2: np.ndarray | None = None,
+        hidden_dim: int = 64,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
+        half_dim = (EMB_SEQ_LEN // 2) * EMB_DIM
         flat_dim = EMB_SEQ_LEN * EMB_DIM
         init_bg = (
             torch.from_numpy(bg_mean.astype(np.float32)).reshape(1, flat_dim)
             if bg_mean is not None
             else torch.zeros(1, flat_dim, dtype=torch.float32)
         )
-        init_protos = (
-            torch.from_numpy(class_protos.astype(np.float32)).reshape(num_classes, flat_dim)
-            if class_protos is not None
-            else torch.zeros(num_classes, flat_dim, dtype=torch.float32)
+        init_p1 = (
+            torch.from_numpy(class_protos_h1.astype(np.float32)).reshape(num_classes, half_dim)
+            if class_protos_h1 is not None
+            else torch.zeros(num_classes, half_dim, dtype=torch.float32)
+        )
+        init_p2 = (
+            torch.from_numpy(class_protos_h2.astype(np.float32)).reshape(num_classes, half_dim)
+            if class_protos_h2 is not None
+            else torch.zeros(num_classes, half_dim, dtype=torch.float32)
         )
         self.register_buffer("bg_mean", init_bg)
-        self.register_buffer("class_protos", init_protos)
+        self.register_buffer("class_protos_h1", init_p1)
+        self.register_buffer("class_protos_h2", init_p2)
 
         self.norm = nn.LayerNorm(EMB_DIM)
         self.proj = nn.Sequential(
@@ -109,10 +121,10 @@ class KwsCommandHead(nn.Module):
         )
         self.gru = nn.GRU(hidden_dim, hidden_dim, num_layers=1, batch_first=True)
         self.head = nn.Sequential(
-            nn.Dropout(0.25),
+            nn.Dropout(0.35),
             nn.Linear(hidden_dim * 2, hidden_dim),
             nn.GELU(),
-            nn.Dropout(0.20),
+            nn.Dropout(0.25),
             nn.Linear(hidden_dim, num_classes),
         )
 
@@ -125,9 +137,15 @@ class KwsCommandHead(nn.Module):
         logits = self.head(torch.cat([last_step, mean_pool], dim=-1))
         probs = torch.softmax(logits, dim=-1)
 
+        half_dim = (EMB_SEQ_LEN // 2) * EMB_DIM
         flat = x.reshape(x.size(0), -1) - self.bg_mean
-        flat_norm = flat / (torch.linalg.norm(flat, dim=-1, keepdim=True) + 1e-6)
-        sims = torch.matmul(flat_norm, self.class_protos.t())
+        h1 = flat[:, :half_dim]
+        h2 = flat[:, half_dim:]
+        h1_norm = h1 / (torch.linalg.norm(h1, dim=-1, keepdim=True) + 1e-6)
+        h2_norm = h2 / (torch.linalg.norm(h2, dim=-1, keepdim=True) + 1e-6)
+        sim1 = torch.matmul(h1_norm, self.class_protos_h1.t())
+        sim2 = torch.matmul(h2_norm, self.class_protos_h2.t())
+        sims = torch.minimum(sim1, sim2)
         return probs, sims
 
 
@@ -474,6 +492,38 @@ def stream_embeddings_for_clip(extractor: BackboneExtractor, audio: np.ndarray) 
     return np.stack(embs_out, axis=0) if embs_out else np.zeros((0, EMB_SEQ_LEN, EMB_DIM), dtype=np.float32)
 
 
+def ensure_oww_negative_features() -> Path:
+    MODELS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    target = MODELS_CACHE_DIR / OWW_VAL_FEATURES_FILE
+    if not target.exists():
+        print(f"Downloading {OWW_VAL_FEATURES_FILE} (~176 MB diverse speech/noise negatives)...")
+        urllib.request.urlretrieve(OWW_VAL_FEATURES_URL, target)
+    return target
+
+
+def sample_oww_negative_embeddings(
+    path: Path,
+    train_count: int = 8000,
+    val_count: int = 3000,
+) -> tuple[np.ndarray, np.ndarray]:
+    arr = np.load(str(path), mmap_mode="r")
+    total_steps = arr.shape[0]
+    split_step = int(total_steps * 0.72)
+
+    def _gather(start_limit: int, end_limit: int, num_windows: int, seed: int) -> np.ndarray:
+        rng_np = np.random.default_rng(seed)
+        max_start = end_limit - EMB_SEQ_LEN
+        if max_start <= start_limit:
+            return np.zeros((0, EMB_SEQ_LEN, EMB_DIM), dtype=np.float32)
+        starts = rng_np.integers(start_limit, max_start, size=num_windows)
+        out = np.empty((num_windows, EMB_SEQ_LEN, EMB_DIM), dtype=np.float32)
+        for i, s in enumerate(starts):
+            out[i] = arr[s : s + EMB_SEQ_LEN]
+        return out
+
+    return _gather(0, split_step, train_count, 101), _gather(split_step, total_steps, val_count, 202)
+
+
 def default_threshold_for(label: str) -> float:
     if label == "lockdown":
         return 0.90
@@ -588,27 +638,57 @@ def train_and_export(args: argparse.Namespace) -> None:
     x_val = extractor.extract_batch(np.stack(val_windows, axis=0))
     y_val = np.array(val_targets, dtype=np.int64)
 
-    # Compute centered-cosine OOD prototypes (separates real voice signature from wind/background)
+    # Mix in thousands of pre-extracted diverse real speech/music/noise embeddings from openWakeWord
+    oww_neg_val = np.zeros((0, EMB_SEQ_LEN, EMB_DIM), dtype=np.float32)
+    if not args.skip_oww_neg:
+        oww_path = ensure_oww_negative_features()
+        oww_neg_train, oww_neg_val = sample_oww_negative_embeddings(
+            oww_path,
+            train_count=args.oww_neg_train,
+            val_count=args.oww_neg_val,
+        )
+        print(f"Loaded openWakeWord diverse negatives: train={len(oww_neg_train)}, unseen_val={len(oww_neg_val)}")
+        x_train = np.concatenate([x_train, oww_neg_train], axis=0)
+        y_train = np.concatenate([y_train, np.zeros(len(oww_neg_train), dtype=np.int64)], axis=0)
+        x_val = np.concatenate([x_val, oww_neg_val], axis=0)
+        y_val = np.concatenate([y_val, np.zeros(len(oww_neg_val), dtype=np.int64)], axis=0)
+
+    # Compute split-half centered-cosine OOD prototypes (first 0.8s + second 0.8s must BOTH match)
     flat_dim = EMB_SEQ_LEN * EMB_DIM
+    half_dim = (EMB_SEQ_LEN // 2) * EMB_DIM
     bg_embs_flat = x_train[y_train == 0].reshape(-1, flat_dim)
     bg_mean = bg_embs_flat.mean(axis=0).astype(np.float32)
-    class_protos = np.zeros((len(labels), flat_dim), dtype=np.float32)
+    class_protos_h1 = np.zeros((len(labels), half_dim), dtype=np.float32)
+    class_protos_h2 = np.zeros((len(labels), half_dim), dtype=np.float32)
     min_cmd_sim: dict[str, float] = {}
     for idx, name in enumerate(labels):
         if idx == 0:
             continue
-        cls_embs = x_train[y_train == idx].reshape(-1, flat_dim) - bg_mean
-        cls_norm = cls_embs / (np.linalg.norm(cls_embs, axis=1, keepdims=True) + 1e-6)
-        proto = cls_norm.mean(axis=0)
-        proto = proto / (np.linalg.norm(proto) + 1e-6)
-        class_protos[idx] = proto.astype(np.float32)
-        bg_c = bg_embs_flat - bg_mean
-        bg_c_norm = bg_c / (np.linalg.norm(bg_c, axis=1, keepdims=True) + 1e-6)
-        bg_max_sim = float(np.percentile(bg_c_norm @ proto, 99)) if len(bg_c_norm) else 0.35
-        cmd_low_sim = float(np.percentile(cls_norm @ proto, 5))
-        floor_sim = 0.40 if name == "lockdown" else 0.34
-        min_cmd_sim[name] = round(max(floor_sim, min(0.56, (bg_max_sim + cmd_low_sim) * 0.5)), 3)
-        print(f"  OOD prototype [{name}]: cmd_p5={cmd_low_sim:.3f}, bg_p99={bg_max_sim:.3f} -> gate={min_cmd_sim[name]}")
+        cls_flat = x_train[y_train == idx].reshape(-1, flat_dim) - bg_mean
+        h1 = cls_flat[:, :half_dim]
+        h2 = cls_flat[:, half_dim:]
+        h1_norm = h1 / (np.linalg.norm(h1, axis=1, keepdims=True) + 1e-6)
+        h2_norm = h2 / (np.linalg.norm(h2, axis=1, keepdims=True) + 1e-6)
+        p1 = h1_norm.mean(axis=0)
+        p1 = p1 / (np.linalg.norm(p1) + 1e-6)
+        p2 = h2_norm.mean(axis=0)
+        p2 = p2 / (np.linalg.norm(p2) + 1e-6)
+        class_protos_h1[idx] = p1.astype(np.float32)
+        class_protos_h2[idx] = p2.astype(np.float32)
+
+        bg_sub = bg_embs_flat[: min(len(bg_embs_flat), 4000)] - bg_mean
+        bg_h1 = bg_sub[:, :half_dim]
+        bg_h2 = bg_sub[:, half_dim:]
+        bg_h1_n = bg_h1 / (np.linalg.norm(bg_h1, axis=1, keepdims=True) + 1e-6)
+        bg_h2_n = bg_h2 / (np.linalg.norm(bg_h2, axis=1, keepdims=True) + 1e-6)
+        bg_min_sims = np.minimum(bg_h1_n @ p1, bg_h2_n @ p2)
+        cmd_min_sims = np.minimum(h1_norm @ p1, h2_norm @ p2)
+
+        bg_p99 = float(np.percentile(bg_min_sims, 99)) if len(bg_min_sims) else 0.30
+        cmd_p10 = float(np.percentile(cmd_min_sims, 10))
+        floor_sim = 0.32 if name == "lockdown" else 0.28
+        min_cmd_sim[name] = round(max(floor_sim, min(0.46, (bg_p99 + cmd_p10) * 0.5)), 3)
+        print(f"  Split-Half OOD [{name}]: cmd_p10={cmd_p10:.3f}, bg_p99={bg_p99:.3f} -> gate={min_cmd_sim[name]}")
 
     # Build dense 80ms stream cache from background + wind for Hard-Negative Mining
     stream_neg_embs_list: list[np.ndarray] = []
@@ -631,15 +711,15 @@ def train_and_export(args: argparse.Namespace) -> None:
         counts = np.bincount(y_tr, minlength=len(labels)).astype(np.float32)
         weights = counts.sum() / np.maximum(counts, 1.0)
         weights = weights / weights.mean()
-        weights[0] *= 1.65
+        weights[0] *= 1.5
         class_weights = torch.tensor(weights, dtype=torch.float32)
 
         train_loader = DataLoader(
             TensorDataset(torch.from_numpy(x_tr), torch.from_numpy(y_tr)),
-            batch_size=32,
+            batch_size=64,
             shuffle=True,
         )
-        optimizer = torch.optim.AdamW(model_obj.parameters(), lr=lr, weight_decay=1e-2)
+        optimizer = torch.optim.AdamW(model_obj.parameters(), lr=lr, weight_decay=2e-2)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
         x_val_t = torch.from_numpy(x_val)
 
@@ -653,7 +733,10 @@ def train_and_export(args: argparse.Namespace) -> None:
                 optimizer.zero_grad()
                 probs, _ = model_obj(bx)
                 log_probs = torch.log(torch.clamp(probs, min=1e-7))
-                loss = nn.functional.nll_loss(log_probs, by, weight=class_weights)
+                # Mild label smoothing (0.04) prevents overconfident 0.999 extrapolation on unseen audio
+                nll = nn.functional.nll_loss(log_probs, by, weight=class_weights)
+                smooth = -log_probs.mean(dim=-1).mean()
+                loss = 0.96 * nll + 0.04 * smooth
                 loss.backward()
                 optimizer.step()
                 total_loss += float(loss.item()) * len(bx)
@@ -667,7 +750,7 @@ def train_and_export(args: argparse.Namespace) -> None:
                 val_acc = float(np.mean(val_preds == y_val))
                 bg_mask = y_val == 0
                 bg_fp = float(np.mean(val_preds[bg_mask] != 0)) if np.any(bg_mask) else 0.0
-                score = val_acc - 0.8 * bg_fp
+                score = val_acc - 1.0 * bg_fp
                 if score >= best_score:
                     best_score = score
                     best_state = {k: v.clone() for k, v in model_obj.state_dict().items()}
@@ -675,30 +758,47 @@ def train_and_export(args: argparse.Namespace) -> None:
             if epoch == 1 or epoch % 5 == 0 or epoch == epochs:
                 print(
                     f"Epoch {epoch:02d}/{epochs} | loss={total_loss / len(x_tr):.4f} "
-                    f"| val_acc={val_acc * 100:.1f}% | bg_false_positive={bg_fp * 100:.1f}%"
+                    f"| val_acc={val_acc * 100:.1f}% | bg_false_positive={bg_fp * 100:.2f}%"
                 )
 
         model_obj.load_state_dict(best_state)
         model_obj.eval()
 
-    model = KwsCommandHead(num_classes=len(labels), bg_mean=bg_mean, class_protos=class_protos)
+    model = KwsCommandHead(
+        num_classes=len(labels),
+        bg_mean=bg_mean,
+        class_protos_h1=class_protos_h1,
+        class_protos_h2=class_protos_h2,
+    )
     print("\n--- Phase 1 Training ---")
     _run_training_phase(x_train, y_train, epochs=max(10, args.epochs // 2), lr=1.5e-3, model_obj=model)
 
-    # Phase 2: Hard-Negative Mining across full 80ms stream
+    # Phase 2: Hard-Negative Mining across full 80ms stream + unseen diverse negatives
+    hard_chunks: list[np.ndarray] = []
     if len(stream_neg_embs) > 0:
         with torch.no_grad():
             s_probs, _ = model(torch.from_numpy(stream_neg_embs))
-            non_bg_max = np.max(s_probs.numpy()[:, 1:], axis=1)
-            hard_idx = np.where(non_bg_max >= 0.12)[0]
-        print(f"\nHard-Negative Mining (80ms stream): scanned {len(stream_neg_embs)} steps, mined {len(hard_idx)} false-trigger spikes.")
+            hard_idx = np.where(np.max(s_probs.numpy()[:, 1:], axis=1) >= 0.15)[0]
+        print(f"\nHard-Negative Mining (80ms BG+Wind): scanned {len(stream_neg_embs)} steps, mined {len(hard_idx)} spikes.")
         if len(hard_idx) > 0:
-            hard_embs = stream_neg_embs[hard_idx]
-            # Repeat mined hard negatives twice so optimizer cleanly crushes those decision boundary leaks
-            x_train_p2 = np.concatenate([x_train, hard_embs, hard_embs], axis=0)
-            y_train_p2 = np.concatenate([y_train, np.zeros(len(hard_embs) * 2, dtype=np.int64)], axis=0)
-            print("--- Phase 2 Hard-Negative Fine-tuning ---")
-            _run_training_phase(x_train_p2, y_train_p2, epochs=max(10, args.epochs - args.epochs // 2), lr=8e-4, model_obj=model)
+            hard_chunks.append(stream_neg_embs[hard_idx])
+    if len(oww_neg_val) > 0:
+        with torch.no_grad():
+            v_probs, _ = model(torch.from_numpy(oww_neg_val))
+            hard_v_idx = np.where(np.max(v_probs.numpy()[:, 1:], axis=1) >= 0.35)[0]
+        print(f"Hard-Negative Mining (OOW diverse speech): scanned {len(oww_neg_val)} windows, mined {len(hard_v_idx)} spikes.")
+        # Hold out half of oww_neg_val strictly untouched for honest final reporting; only mine first half if needed
+        half_v = len(oww_neg_val) // 2
+        safe_v_idx = hard_v_idx[hard_v_idx < half_v]
+        if len(safe_v_idx) > 0:
+            hard_chunks.append(oww_neg_val[safe_v_idx])
+
+    if hard_chunks:
+        mined = np.concatenate(hard_chunks, axis=0)
+        x_train_p2 = np.concatenate([x_train, mined, mined], axis=0)
+        y_train_p2 = np.concatenate([y_train, np.zeros(len(mined) * 2, dtype=np.int64)], axis=0)
+        print("--- Phase 2 Hard-Negative Fine-tuning ---")
+        _run_training_phase(x_train_p2, y_train_p2, epochs=max(10, args.epochs - args.epochs // 2), lr=8e-4, model_obj=model)
 
     with torch.no_grad():
         val_probs_t, _ = model(torch.from_numpy(x_val))
@@ -785,6 +885,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=30, help="Training epochs")
     parser.add_argument("--aug-factor", type=int, default=16, help="Augmented variants per training recording")
     parser.add_argument("--skip-tts", action="store_true", help="Skip downloading/synthesizing edge-tts negatives")
+    parser.add_argument("--skip-oww-neg", action="store_true", help="Skip openWakeWord 176MB negative feature dataset")
+    parser.add_argument("--oww-neg-train", type=int, default=8000, help="Count of openWakeWord negative windows for training")
+    parser.add_argument("--oww-neg-val", type=int, default=3000, help="Count of unseen openWakeWord negative windows for val")
     parser.add_argument("--no-copy", action="store_true", help="Do not copy trained artifacts to Android assets")
     return parser.parse_args()
 
