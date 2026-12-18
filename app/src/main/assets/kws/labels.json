@@ -14,7 +14,7 @@
     "lockdown": 0.9
   },
   "min_similarities": {
-    "lockdown": 0.32
+    "lockdown": 0.22
   },
   "consecutive_hits": {
     "lockdown": 3

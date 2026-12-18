@@ -90,13 +90,6 @@ class AssistantService : AccessibilityService() {
                     flashHandler.removeCallbacksAndMessages(null)
                     Log.d("JARVIS_DEBUG", "Front Light đã đóng thủ công, đồng bộ isFlashOn = false")
                 }
-                BlackoutActivity.ACTION_ABORT_BLACKOUT_TEST -> {
-                    handler.removeCallbacks(blackoutEndRunnable)
-                    isBlackoutRunning = false
-                    isLocked = false
-                    blackoutEndMs = 0L
-                    Log.d("JARVIS_DEBUG", "Đã thoát Blackout bằng nút Test.")
-                }
                 VoiceSampleRecorderActivity.ACTION_RECORDER_STATE -> {
                     val recording = intent.getBooleanExtra(VoiceSampleRecorderActivity.EXTRA_RECORDING, false)
                     if (recording) {
@@ -161,7 +154,6 @@ class AssistantService : AccessibilityService() {
         val filter = IntentFilter().apply {
             addAction("ACTION_TOGGLE_JARVIS")
             addAction(FrontLightActivity.ACTION_FRONT_LIGHT_CLOSED)
-            addAction(BlackoutActivity.ACTION_ABORT_BLACKOUT_TEST)
             addAction(VoiceSampleRecorderActivity.ACTION_RECORDER_STATE)
         }
 

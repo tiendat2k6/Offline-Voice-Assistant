@@ -10,10 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.CountDownTimer
 import android.view.Gravity
-import android.view.ViewGroup
 import android.view.WindowManager
-import android.graphics.drawable.GradientDrawable
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
@@ -27,7 +24,6 @@ class BlackoutActivity : AppCompatActivity() {
 
     companion object {
         const val ACTION_CLOSE_BLACKOUT = "com.example.trolyao.ACTION_CLOSE_BLACKOUT"
-        const val ACTION_ABORT_BLACKOUT_TEST = "com.example.trolyao.ACTION_ABORT_BLACKOUT_TEST"
         const val EXTRA_DURATION_MS = "extra_duration_ms"
     }
 
@@ -81,30 +77,8 @@ class BlackoutActivity : AppCompatActivity() {
             setPadding(0, 32, 0, 0)
         }
 
-        // Temporary exit button for testing voice lockdown without waiting 10 minutes
-        val btnTestExit = Button(this).apply {
-            text = "THOÁT BLACKOUT (TEST)"
-            setTextColor(Color.parseColor("#FF5252"))
-            textSize = 14f
-            setPadding(48, 28, 48, 28)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#240B0B"))
-                setStroke(3, Color.parseColor("#FF5252"))
-                cornerRadius = 16f
-            }
-            setOnClickListener {
-                sendBroadcast(Intent(ACTION_ABORT_BLACKOUT_TEST).setPackage(packageName))
-                finish()
-            }
-        }
-        val exitParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { setMargins(0, 64, 0, 0) }
-
         root.addView(titleView)
         root.addView(timerView)
-        root.addView(btnTestExit, exitParams)
         setContentView(root)
 
         WindowCompat.setDecorFitsSystemWindows(window, false)

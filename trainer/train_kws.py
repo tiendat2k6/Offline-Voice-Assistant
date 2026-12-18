@@ -686,7 +686,7 @@ def train_and_export(args: argparse.Namespace) -> None:
 
         bg_p99 = float(np.percentile(bg_min_sims, 99)) if len(bg_min_sims) else 0.30
         cmd_p10 = float(np.percentile(cmd_min_sims, 10))
-        floor_sim = 0.32 if name == "lockdown" else 0.28
+        floor_sim = 0.22 if name == "lockdown" else 0.20
         min_cmd_sim[name] = round(max(floor_sim, min(0.46, (bg_p99 + cmd_p10) * 0.5)), 3)
         print(f"  Split-Half OOD [{name}]: cmd_p10={cmd_p10:.3f}, bg_p99={bg_p99:.3f} -> gate={min_cmd_sim[name]}")
 
