@@ -39,7 +39,8 @@
             android:exported="false"
             android:excludeFromRecents="true"
             android:launchMode="singleTask"
-            android:showWhenLocked="true" />
+            android:showWhenLocked="true"
+            android:theme="@style/Theme.TroLyAo.Blackout" />
 
         <activity
             android:name=".FrontLightActivity"

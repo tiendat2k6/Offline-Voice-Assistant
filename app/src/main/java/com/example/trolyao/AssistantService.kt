@@ -2,6 +2,7 @@ package com.example.trolyao
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -34,6 +35,102 @@ import com.example.trolyao.JarvisVoice.speak
 
 
 class AssistantService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        private var activeInstance: AssistantService? = null
+
+        fun requestBlackoutSnapBack() {
+            activeInstance?.snapBackBlackoutIfNeeded()
+        }
+    }
+
+    init {
+        activeInstance = this
+    }
+
+    private var blackoutLockPhaseUntilMs = 0L
+    private var lastBlackoutSnapMs = 0L
+    private var isScreenOnReceiverRegistered = false
+
+    private val blackoutLaunchRunnable = Runnable {
+        if (!isLocked) return@Runnable
+        val remaining = (blackoutEndMs - System.currentTimeMillis()).coerceAtLeast(1000L)
+        launchBlackoutActivity(remainingMs = remaining, wakeScreen = true, animated = true)
+    }
+
+    private val screenOnReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_ON && isLocked) {
+                val now = System.currentTimeMillis()
+                if (now >= blackoutLockPhaseUntilMs) {
+                    val remaining = (blackoutEndMs - now).coerceAtLeast(1000L)
+                    launchBlackoutActivity(remainingMs = remaining, wakeScreen = false, animated = true)
+                }
+            }
+        }
+    }
+
+    private fun isScreenInteractive(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isInteractive
+    }
+
+    private fun launchBlackoutActivity(remainingMs: Long, wakeScreen: Boolean, animated: Boolean) {
+        if (wakeScreen) {
+            @Suppress("DEPRECATION")
+            val screenWake = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "Jarvis::BlackoutWake"
+            )
+            screenWake.acquire(2000L)
+        }
+
+        val intent = Intent(this, BlackoutActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+            if (!animated) {
+                addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            }
+            putExtra(BlackoutActivity.EXTRA_DURATION_MS, remainingMs)
+            putExtra("EXTRA_WAKE_ON_START", wakeScreen)
+        }
+
+        val options = if (animated) {
+            ActivityOptions.makeCustomAnimation(this, R.anim.blackout_fade_in, R.anim.blackout_hold)
+        } else {
+            ActivityOptions.makeCustomAnimation(this, 0, 0)
+        }
+        startActivity(intent, options.toBundle())
+    }
+
+    private fun snapBackBlackoutIfNeeded() {
+        if (!isLocked) return
+        val now = System.currentTimeMillis()
+        if (now < blackoutLockPhaseUntilMs) return
+        if (!isScreenInteractive()) return
+        if (now - lastBlackoutSnapMs < 120L) return
+        lastBlackoutSnapMs = now
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+        }
+        val remaining = (blackoutEndMs - now).coerceAtLeast(1000L)
+        launchBlackoutActivity(remainingMs = remaining, wakeScreen = false, animated = false)
+    }
+
+    private fun unregisterScreenOnReceiverSafe() {
+        if (!isScreenOnReceiverRegistered) return
+        try {
+            unregisterReceiver(screenOnReceiver)
+        } catch (_: Exception) {
+        } finally {
+            isScreenOnReceiverRegistered = false
+        }
+    }
 
     private val CHANNEL_ID = "Jarvis_Channel"
     private val NOTIFICATION_ID = 123
@@ -255,19 +352,35 @@ class AssistantService : AccessibilityService() {
         }
     }
 
-    // --- Black Out trên điện thoại: dùng Activity riêng để tránh ColorOS chặn overlay đen ---
+    // --- Black Out trên điện thoại: tắt màn/khóa Keyguard trước rồi mới hiện BlackoutActivity mượt mà ---
     fun triggerPhoneBlackout(enable: Boolean) {
         isLocked = enable
+        handler.removeCallbacks(blackoutLaunchRunnable)
         if (enable) {
             val durationMs = 600_000L
             blackoutEndMs = System.currentTimeMillis() + durationMs
-            val intent = Intent(this, BlackoutActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                putExtra(BlackoutActivity.EXTRA_DURATION_MS, durationMs)
+            blackoutLockPhaseUntilMs = System.currentTimeMillis() + 950L
+            lastBlackoutSnapMs = 0L
+
+            if (!isScreenOnReceiverRegistered) {
+                ContextCompat.registerReceiver(
+                    this,
+                    screenOnReceiver,
+                    IntentFilter(Intent.ACTION_SCREEN_ON),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+                isScreenOnReceiverRegistered = true
             }
-            startActivity(intent)
+
+            // 1. Tắt màn hình và khóa thiết bị trước để cắt ngang mọi app đang mở
+            performLock()
+
+            // 2. Sau khi ColorOS khóa xong màn hình, đánh thức nhẹ và fade-in BlackoutActivity lên trên Lockscreen
+            handler.postDelayed(blackoutLaunchRunnable, 550L)
         } else {
             blackoutEndMs = 0L
+            blackoutLockPhaseUntilMs = 0L
+            unregisterScreenOnReceiverSafe()
             sendBroadcast(Intent(BlackoutActivity.ACTION_CLOSE_BLACKOUT).setPackage(packageName))
             performLock() // KHÓA MÁY: Ép Android quay về Lockscreen
         }
@@ -502,7 +615,11 @@ class AssistantService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         handler.removeCallbacksAndMessages(null)
+        unregisterScreenOnReceiverSafe()
         unregisterReceiver(notificationReceiver)
         wakeLock?.release()
         voiceEngine?.stop()
@@ -511,16 +628,36 @@ class AssistantService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (isLocked && event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            val pkg = event.packageName?.toString()
-            if (pkg != null && pkg != packageName) {
-                val remaining = (blackoutEndMs - System.currentTimeMillis()).coerceAtLeast(1000L)
-                val intent = Intent(this, BlackoutActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    putExtra(BlackoutActivity.EXTRA_DURATION_MS, remaining)
-                }
-                startActivity(intent)
-            }
+        if (!isLocked || event == null) return
+        val now = System.currentTimeMillis()
+        if (now < blackoutLockPhaseUntilMs) return
+        if (!isScreenInteractive()) return
+
+        val eventType = event.eventType
+        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        ) {
+            return
+        }
+
+        val eventPkg = event.packageName?.toString()
+        val activePkg = rootInActiveWindow?.packageName?.toString()
+
+        val windowChangedAway =
+            eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                eventPkg != null &&
+                eventPkg != packageName
+
+        val activeRootChangedAway =
+            activePkg != null &&
+                activePkg != packageName
+
+        if (windowChangedAway || activeRootChangedAway) {
+            Log.d(
+                "JARVIS_BLACKOUT",
+                "Blocking escape: type=$eventType eventPkg=$eventPkg activePkg=$activePkg"
+            )
+            snapBackBlackoutIfNeeded()
         }
     }
     override fun onInterrupt() {}
