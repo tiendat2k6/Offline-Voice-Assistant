@@ -299,7 +299,8 @@ class AssistantService : AccessibilityService() {
             CustomKwsEngine(
                 applicationContext.assets,
                 engineListener,
-                java.io.File(applicationContext.filesDir, "kws_events.log")
+                java.io.File(applicationContext.filesDir, "kws_events.log"),
+                java.io.File(applicationContext.filesDir, "kws_debug_wavs")
             )
         } else {
             Log.i("JARVIS_DEBUG", "Chưa có model tự train tại assets/kws -> dùng SherpaVoiceEngine fallback.")

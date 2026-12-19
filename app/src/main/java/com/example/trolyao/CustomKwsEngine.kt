@@ -22,7 +22,8 @@ import kotlin.math.sqrt
 class CustomKwsEngine(
     private val assetManager: AssetManager,
     private val listener: VoiceEngine.Listener,
-    private val eventLogFile: java.io.File? = null
+    private val eventLogFile: java.io.File? = null,
+    private val debugAudioDir: java.io.File? = null
 ) : VoiceEngine {
 
     companion object {
@@ -38,12 +39,72 @@ class CustomKwsEngine(
         private const val EMB_SEQ_LEN = 16
         private const val EMB_DIM = 96
         private const val ZERO_MIC_FALLBACK_FRAMES = 12
+        private const val DEBUG_RING_SAMPLES = STEP_SAMPLES * 32 // 2.56s @ 16kHz (~80KB)
+        private const val MAX_DEBUG_WAV_FILES = 5
 
         fun hasTrainedModel(assetManager: AssetManager): Boolean {
             val files = assetManager.list(KWS_ASSET_DIR)?.toSet() ?: return false
             return files.containsAll(
                 listOf("melspectrogram.onnx", "embedding_model.onnx", "commands_head.onnx", "labels.json")
             )
+        }
+
+        internal fun snapshotPcmRing(ring: ShortArray, writePos: Int, filled: Int): ShortArray {
+            val count = minOf(filled, ring.size)
+            if (count <= 0) return ShortArray(0)
+            val out = ShortArray(count)
+            val start = (writePos - count + ring.size) % ring.size
+            val firstPart = minOf(count, ring.size - start)
+            System.arraycopy(ring, start, out, 0, firstPart)
+            if (firstPart < count) {
+                System.arraycopy(ring, 0, out, firstPart, count - firstPart)
+            }
+            return out
+        }
+
+        internal fun encodePcm16MonoWav(samples: ShortArray, sampleRate: Int = SAMPLE_RATE): ByteArray {
+            val dataBytes = samples.size * 2
+            val buf = java.nio.ByteBuffer.allocate(44 + dataBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            buf.put("RIFF".toByteArray(Charsets.US_ASCII))
+            buf.putInt(36 + dataBytes)
+            buf.put("WAVE".toByteArray(Charsets.US_ASCII))
+            buf.put("fmt ".toByteArray(Charsets.US_ASCII))
+            buf.putInt(16) // PCM chunk size
+            buf.putShort(1) // PCM format
+            buf.putShort(1) // mono
+            buf.putInt(sampleRate)
+            buf.putInt(sampleRate * 2)
+            buf.putShort(2) // block align
+            buf.putShort(16) // bits per sample
+            buf.put("data".toByteArray(Charsets.US_ASCII))
+            buf.putInt(dataBytes)
+            for (s in samples) {
+                buf.putShort(s)
+            }
+            return buf.array()
+        }
+
+        internal fun writeRotatedDebugWav(
+            dir: java.io.File,
+            samples: ShortArray,
+            intent: String,
+            nowMs: Long = System.currentTimeMillis(),
+            maxFiles: Int = MAX_DEBUG_WAV_FILES
+        ): java.io.File? {
+            if (samples.isEmpty()) return null
+            if (!dir.exists() && !dir.mkdirs()) return null
+            val safeIntent = intent.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "unknown" }
+            val outFile = java.io.File(dir, "kws_${nowMs}_${safeIntent}.wav")
+            outFile.writeBytes(encodePcm16MonoWav(samples))
+
+            val wavs = dir.listFiles { f -> f.isFile && f.name.endsWith(".wav") }
+                ?.sortedBy { it.lastModified() }
+                ?: return outFile
+            val excess = wavs.size - maxFiles
+            for (i in 0 until excess.coerceAtLeast(0)) {
+                wavs[i].delete()
+            }
+            return outFile
         }
     }
 
@@ -117,6 +178,22 @@ class CustomKwsEngine(
             }
         } catch (_: Exception) {
         }
+    }
+
+    private fun saveTriggerWavAsync(samples: ShortArray, intent: String) {
+        val dir = debugAudioDir ?: return
+        if (samples.isEmpty()) return
+        val nowMs = System.currentTimeMillis()
+        Thread({
+            try {
+                val saved = writeRotatedDebugWav(dir, samples, intent, nowMs)
+                if (saved != null) {
+                    Log.d(TAG, "Saved trigger debug WAV: ${saved.name} (${samples.size} samples)")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to write trigger debug WAV", e)
+            }
+        }, "Jarvis-DebugWav").start()
     }
 
     private fun closeSession(session: OrtSession?) {
@@ -220,6 +297,10 @@ class CustomKwsEngine(
             val embRing = FloatArray(EMB_SEQ_LEN * EMB_DIM)
             var embFilledSteps = 0
 
+            val pcmRing = ShortArray(DEBUG_RING_SAMPLES)
+            var pcmRingWritePos = 0
+            var pcmRingFilled = 0
+
             var zeroFrameStreak = 0
             var wasMuted = false
             recorder.startRecording()
@@ -238,8 +319,11 @@ class CustomKwsEngine(
                         overlapTail.fill(0f)
                         melRing.fill(0f)
                         embRing.fill(0f)
+                        pcmRing.fill(0)
                         melFilledFrames = 0
                         embFilledSteps = 0
+                        pcmRingWritePos = 0
+                        pcmRingFilled = 0
                         decisionTracker.reset()
                         wasMuted = true
                     }
@@ -280,6 +364,14 @@ class CustomKwsEngine(
                 }
 
                 var sqSum = 0f
+                val firstCopy = minOf(STEP_SAMPLES, DEBUG_RING_SAMPLES - pcmRingWritePos)
+                System.arraycopy(pcmStep, 0, pcmRing, pcmRingWritePos, firstCopy)
+                if (firstCopy < STEP_SAMPLES) {
+                    System.arraycopy(pcmStep, firstCopy, pcmRing, 0, STEP_SAMPLES - firstCopy)
+                }
+                pcmRingWritePos = (pcmRingWritePos + STEP_SAMPLES) % DEBUG_RING_SAMPLES
+                pcmRingFilled = minOf(DEBUG_RING_SAMPLES, pcmRingFilled + STEP_SAMPLES)
+
                 System.arraycopy(overlapTail, 0, melInputSamples, 0, MEL_OVERLAP_SAMPLES)
                 for (i in 0 until STEP_SAMPLES) {
                     val centered = pcmStep[i] - mean
@@ -329,6 +421,7 @@ class CustomKwsEngine(
                     appendEventLog(
                         "TRIGGERED intent=$intent score=${"%.3f".format(decision.topScore)} sim=${"%.3f".format(decision.topSimilarity)} rms=${"%.4f".format(stepRms)} src=$currentSourceLabel"
                     )
+                    saveTriggerWavAsync(snapshotPcmRing(pcmRing, pcmRingWritePos, pcmRingFilled), intent)
                     listener.onIntentDetected(intent, decision.topLabel)
                 }
             }
