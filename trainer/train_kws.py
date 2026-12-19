@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import random
@@ -77,6 +78,30 @@ NEGATIVE_TTS_PHRASES: list[tuple[str, str]] = [
     ("en-US-JennyNeural", "Turn off the lights before going to sleep tonight."),
     ("en-US-GuyNeural", "Focus on the main task and take a short break later."),
     ("en-US-JennyNeural", "Okay Google, what is the weather forecast for tomorrow?"),
+    # Confusable "jarvis" / "system" / "lock" phrases (must NOT trigger lockdown)
+    ("en-US-GuyNeural", "jarvis"),
+    ("en-US-JennyNeural", "hey jarvis"),
+    ("en-US-GuyNeural", "jarvis system"),
+    ("en-US-JennyNeural", "jarvis system ready"),
+    ("en-US-GuyNeural", "jarvis system is ready"),
+    ("en-US-JennyNeural", "jarvis system online"),
+    ("en-US-GuyNeural", "jarvis system check"),
+    ("en-US-JennyNeural", "system ready"),
+    ("en-US-GuyNeural", "system is ready"),
+    ("en-US-JennyNeural", "system jarvis"),
+    ("en-US-GuyNeural", "the system jarvis"),
+    ("en-US-JennyNeural", "lock down"),
+    ("en-US-GuyNeural", "lock the screen"),
+    ("en-US-JennyNeural", "lock the screen jarvis"),
+    ("en-US-GuyNeural", "jarvis lock the phone"),
+    ("en-US-JennyNeural", "shut down the system"),
+    ("en-US-GuyNeural", "restart the system"),
+    ("en-US-JennyNeural", "jarvis what time is it"),
+    ("en-US-GuyNeural", "jarvis turn on the light"),
+    ("en-US-JennyNeural", "jarvis wake up"),
+    ("en-US-GuyNeural", "jarvis go to sleep"),
+    ("en-US-JennyNeural", "jarvis stop listening"),
+    ("en-US-GuyNeural", "open the system settings"),
 ]
 
 
@@ -219,16 +244,21 @@ def _synthesize_windows_sapi(phrases: list[tuple[str, str]], cache_dir: Path) ->
     lines = [
         "Add-Type -AssemblyName System.Speech",
         "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer",
-        "$synth.Rate = 0",
+        "$voices = @($synth.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'en*' } | ForEach-Object { $_.VoiceInfo.Name })",
+        "if ($voices.Count -eq 0) { $voices = @('') }",
     ]
+    rates = (-1, 1)
     for idx, (_, text) in enumerate(phrases):
-        out_wav = cache_dir / f"sapi_neg_{idx:03d}.wav"
-        if out_wav.exists():
-            continue
-        safe_text = text.replace("'", "''")
-        safe_path = str(out_wav).replace("'", "''")
-        lines.append(f"$synth.SetOutputToWaveFile('{safe_path}')")
-        lines.append(f"$synth.Speak('{safe_text}')")
+        for rate_idx, rate in enumerate(rates):
+            out_wav = cache_dir / f"sapi_neg_{idx:03d}_r{rate_idx}.wav"
+            if out_wav.exists():
+                continue
+            safe_text = text.replace("'", "''")
+            safe_path = str(out_wav).replace("'", "''")
+            lines.append(f"$v = $voices[{idx + rate_idx} % $voices.Count]; if ($v -ne '') {{ $synth.SelectVoice($v) }}")
+            lines.append(f"$synth.Rate = {rate}")
+            lines.append(f"$synth.SetOutputToWaveFile('{safe_path}')")
+            lines.append(f"$synth.Speak('{safe_text}')")
     lines.append("$synth.SetOutputToDefaultAudioDevice()")
     lines.append("$synth.Dispose()")
 
@@ -243,11 +273,18 @@ def _synthesize_windows_sapi(phrases: list[tuple[str, str]], cache_dir: Path) ->
 
 def generate_tts_negatives(cache_dir: Path) -> list[np.ndarray]:
     cache_dir.mkdir(parents=True, exist_ok=True)
+    sig = hashlib.sha256(json.dumps(NEGATIVE_TTS_PHRASES, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+    sig_file = cache_dir / "phrases_sig.txt"
+    if not sig_file.exists() or sig_file.read_text(encoding="utf-8").strip() != sig:
+        for old_wav in cache_dir.glob("*.wav"):
+            old_wav.unlink()
+        sig_file.write_text(sig, encoding="utf-8")
+
     cached_edge = sorted(cache_dir.glob("tts_neg_*.wav"))
     cached_sapi = sorted(cache_dir.glob("sapi_neg_*.wav"))
     if len(cached_edge) >= len(NEGATIVE_TTS_PHRASES):
         return [load_wav_pcm16_scale(p) for p in cached_edge]
-    if len(cached_sapi) >= len(NEGATIVE_TTS_PHRASES) // 2:
+    if len(cached_sapi) >= len(NEGATIVE_TTS_PHRASES):
         return [load_wav_pcm16_scale(p) for p in cached_sapi]
 
     print(f"Generating {len(NEGATIVE_TTS_PHRASES)} synthetic negative speech clips...")
@@ -614,14 +651,34 @@ def train_and_export(args: argparse.Namespace) -> None:
         + slice_negative_windows(tts_clips, max_windows=target_neg_total, rng=rng, hop_samples=2560)
         + build_synthetic_noise_windows(max(240, target_neg_total // 2), np_rng)
     )
-    # Truncated command crops (first 35%-55%) as hard negatives so partial speech maps to background
+    # Self-voice hard negatives (front, middle, tail, swapped halves) so partial/reordered
+    # words like "jarvis system ready" or "system jarvis" in the user's own voice map to background.
+    self_hard_neg_clips: list[np.ndarray] = []
     for cmd_dir in command_dirs:
         for p in sorted(cmd_dir.glob("*.wav")):
             raw = trim_silence(load_wav_pcm16_scale(p))
-            if len(raw) > SAMPLE_RATE // 3:
-                for frac in (0.35, 0.55):
-                    partial = raw[: int(len(raw) * frac)]
-                    neg_pool.append(place_in_window(partial, rng, tail_padding_range=(0, SAMPLE_RATE // 2)))
+            n = len(raw)
+            if n <= SAMPLE_RATE // 3:
+                continue
+            for frac in (0.35, 0.48):
+                partial = raw[: int(n * frac)]
+                self_hard_neg_clips.append(partial)
+                neg_pool.append(place_in_window(partial, rng, tail_padding_range=(0, SAMPLE_RATE // 2)))
+            for frac in (0.45, 0.58):
+                tail = raw[int(n * frac) :]
+                if len(tail) > SAMPLE_RATE // 5:
+                    self_hard_neg_clips.append(tail)
+                    neg_pool.append(place_in_window(tail, rng, tail_padding_range=(0, SAMPLE_RATE // 2)))
+            mid = raw[int(n * 0.20) : int(n * 0.74)]
+            if len(mid) > SAMPLE_RATE // 5:
+                self_hard_neg_clips.append(mid)
+                neg_pool.append(place_in_window(mid, rng, tail_padding_range=(0, SAMPLE_RATE // 2)))
+            pause = np.zeros(rng.randint(800, 5600), dtype=np.float32)
+            swapped = np.concatenate([raw[int(n * 0.46) :], pause, raw[: int(n * 0.42)]])
+            self_hard_neg_clips.append(swapped)
+            neg_pool.append(place_in_window(swapped, rng, tail_padding_range=(0, SAMPLE_RATE // 3)))
+
+    print(f"Generated {len(self_hard_neg_clips)} self-voice partial/swapped hard-negative clips.")
 
     rng.shuffle(neg_pool)
     neg_split = max(30, int(len(neg_pool) * 0.8))
@@ -686,14 +743,28 @@ def train_and_export(args: argparse.Namespace) -> None:
 
         bg_p99 = float(np.percentile(bg_min_sims, 99)) if len(bg_min_sims) else 0.30
         cmd_p10 = float(np.percentile(cmd_min_sims, 10))
-        floor_sim = 0.22 if name == "lockdown" else 0.20
+        floor_sim = 0.24 if name == "lockdown" else 0.20
         min_cmd_sim[name] = round(max(floor_sim, min(0.46, (bg_p99 + cmd_p10) * 0.5)), 3)
         print(f"  Split-Half OOD [{name}]: cmd_p10={cmd_p10:.3f}, bg_p99={bg_p99:.3f} -> gate={min_cmd_sim[name]}")
 
-    # Build dense 80ms stream cache from background + wind for Hard-Negative Mining
+    # Build dense 80ms stream cache from background + wind + confuser speech + self-voice partials
     stream_neg_embs_list: list[np.ndarray] = []
     for clip in bg_clips:
         se = stream_embeddings_for_clip(extractor, clip)
+        if len(se) > 0:
+            stream_neg_embs_list.append(se)
+    for clip in tts_clips:
+        padded = np.concatenate([np.zeros(8000, dtype=np.float32), clip, np.zeros(12000, dtype=np.float32)])
+        se = stream_embeddings_for_clip(extractor, padded)
+        if len(se) > 0:
+            stream_neg_embs_list.append(se)
+    # Use a deterministic subset of self-voice partial/swapped streams for hard-negative mining
+    rng_stream = random.Random(123)
+    sampled_self_negs = list(self_hard_neg_clips)
+    rng_stream.shuffle(sampled_self_negs)
+    for clip in sampled_self_negs[: min(len(sampled_self_negs), 160)]:
+        padded = np.concatenate([np.zeros(8000, dtype=np.float32), clip, np.zeros(12000, dtype=np.float32)])
+        se = stream_embeddings_for_clip(extractor, padded)
         if len(se) > 0:
             stream_neg_embs_list.append(se)
     wind_stream_clips = build_synthetic_noise_windows(16, np_rng)
@@ -863,7 +934,7 @@ def train_and_export(args: argparse.Namespace) -> None:
         "labels": labels,
         "thresholds": {name: default_threshold_for(name) for name in labels if name != "background"},
         "min_similarities": min_cmd_sim,
-        "consecutive_hits": {name: (3 if name in ("lockdown", "lock_screen") else 2) for name in labels if name != "background"},
+        "consecutive_hits": {name: (2 if name == "lockdown" else (3 if name == "lock_screen" else 2)) for name in labels if name != "background"},
     }
     labels_json_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
