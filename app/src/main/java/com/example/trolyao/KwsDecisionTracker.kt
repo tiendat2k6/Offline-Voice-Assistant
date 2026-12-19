@@ -50,9 +50,9 @@ data class KwsConfig(
  */
 class KwsDecisionTracker(
     private val config: KwsConfig,
-    private val minMarginOverBackground: Float = 0.35f,
+    private val minMarginOverBackground: Float = 0.55f,
     private val cooldownMs: Long = 2800L,
-    private val minAudioRms: Float = 0.0025f
+    private val minAudioRms: Float = 0.0055f
 ) {
     data class Decision(
         val topLabel: String,

@@ -21,7 +21,8 @@ import kotlin.math.sqrt
  */
 class CustomKwsEngine(
     private val assetManager: AssetManager,
-    private val listener: VoiceEngine.Listener
+    private val listener: VoiceEngine.Listener,
+    private val eventLogFile: java.io.File? = null
 ) : VoiceEngine {
 
     companion object {
@@ -102,6 +103,20 @@ class CustomKwsEngine(
         headSession = null
         embSession = null
         melSession = null
+    }
+
+    private fun appendEventLog(message: String) {
+        val file = eventLogFile ?: return
+        try {
+            val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+                .format(java.util.Date())
+            file.appendText("$ts $message\n")
+            if (file.length() > 24_000L) {
+                val tail = file.readLines().takeLast(120)
+                file.writeText(tail.joinToString("\n", postfix = "\n"))
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun closeSession(session: OrtSession?) {
@@ -297,6 +312,11 @@ class CustomKwsEngine(
                         TAG,
                         "Candidate ${decision.topLabel} score=${"%.3f".format(decision.topScore)} sim=${"%.3f".format(decision.topSimilarity)} rms=${"%.4f".format(stepRms)}"
                     )
+                    if (decision.topScore >= 0.65f) {
+                        appendEventLog(
+                            "CANDIDATE label=${decision.topLabel} score=${"%.3f".format(decision.topScore)} sim=${"%.3f".format(decision.topSimilarity)} rms=${"%.4f".format(stepRms)} src=$currentSourceLabel"
+                        )
+                    }
                 }
 
                 val intent = decision.triggeredIntent
@@ -305,6 +325,9 @@ class CustomKwsEngine(
                     Log.i(
                         TAG,
                         "Triggered custom command=$intent score=${"%.3f".format(decision.topScore)} sim=${"%.3f".format(decision.topSimilarity)}"
+                    )
+                    appendEventLog(
+                        "TRIGGERED intent=$intent score=${"%.3f".format(decision.topScore)} sim=${"%.3f".format(decision.topSimilarity)} rms=${"%.4f".format(stepRms)} src=$currentSourceLabel"
                     )
                     listener.onIntentDetected(intent, decision.topLabel)
                 }

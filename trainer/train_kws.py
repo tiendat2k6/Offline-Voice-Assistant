@@ -458,14 +458,18 @@ def slice_negative_windows(
     return windows[:max_windows]
 
 
-def build_synthetic_noise_windows(count: int, np_rng: np.random.Generator) -> list[np.ndarray]:
+def build_synthetic_noise_windows(
+    count: int,
+    np_rng: np.random.Generator,
+    room_clips: list[np.ndarray] | None = None,
+) -> list[np.ndarray]:
     out: list[np.ndarray] = []
     b_low, a_low = signal.butter(3, 420.0 / (SAMPLE_RATE / 2), "low")
     b_band, a_band = signal.butter(3, [250.0 / (SAMPLE_RATE / 2), 2400.0 / (SAMPLE_RATE / 2)], "band")
     t_env = np.linspace(0.0, 1.0, WINDOW_SAMPLES, dtype=np.float32)
 
     for i in range(count):
-        mode = i % 4
+        mode = i % 5
         if mode == 0:
             # Steady white / electronic floor
             amp = float(np_rng.uniform(5.0, 700.0))
@@ -485,12 +489,24 @@ def build_synthetic_noise_windows(count: int, np_rng: np.random.Generator) -> li
             d = int(np_rng.integers(2400, 12000))
             gate[s : min(WINDOW_SAMPLES, s + d)] = 1.0
             w = signal.lfilter(b_band, a_band, raw).astype(np.float32) * gate
+        elif mode == 3:
+            # Multi-syllable speech-cadence chatter layered onto actual room noise floor
+            amp = float(np_rng.uniform(250.0, 3800.0))
+            raw = np_rng.normal(0.0, amp, size=WINDOW_SAMPLES).astype(np.float32)
+            syl_rate = float(np_rng.uniform(3.0, 6.0))
+            mod = np.maximum(0.0, np.sin(2.0 * np.pi * syl_rate * t_env + float(np_rng.uniform(0, 6.28)))) ** 1.5
+            w = signal.lfilter(b_band, a_band, raw).astype(np.float32) * mod
         else:
             # Impulse taps / desk bumps / rustling clicks
             w = np_rng.normal(0.0, 40.0, size=WINDOW_SAMPLES).astype(np.float32)
             for _ in range(int(np_rng.integers(1, 5))):
                 pos = int(np_rng.integers(0, WINDOW_SAMPLES - 800))
                 w[pos : pos + 400] += np_rng.normal(0.0, float(np_rng.uniform(500.0, 6000.0)), size=400).astype(np.float32) * np.exp(-np.linspace(0.0, 5.0, 400, dtype=np.float32))
+        if room_clips and (i % 2 == 0):
+            rc = room_clips[int(np_rng.integers(0, len(room_clips)))]
+            if len(rc) >= WINDOW_SAMPLES:
+                off = int(np_rng.integers(0, len(rc) - WINDOW_SAMPLES + 1))
+                w = w + rc[off : off + WINDOW_SAMPLES] * float(np_rng.uniform(0.3, 1.0))
         out.append(np.clip(w, -32768.0, 32767.0).astype(np.float32))
     return out
 
@@ -563,7 +579,7 @@ def sample_oww_negative_embeddings(
 
 def default_threshold_for(label: str) -> float:
     if label == "lockdown":
-        return 0.90
+        return 0.91
     if label == "lock_screen":
         return 0.88
     return 0.84
@@ -649,7 +665,7 @@ def train_and_export(args: argparse.Namespace) -> None:
     neg_pool = (
         slice_negative_windows(bg_clips, max_windows=target_neg_total, rng=rng, hop_samples=2560)
         + slice_negative_windows(tts_clips, max_windows=target_neg_total, rng=rng, hop_samples=2560)
-        + build_synthetic_noise_windows(max(240, target_neg_total // 2), np_rng)
+        + build_synthetic_noise_windows(max(320, target_neg_total // 2), np_rng, room_clips=bg_clips)
     )
     # Self-voice hard negatives (front, middle, tail, swapped halves) so partial/reordered
     # words like "jarvis system ready" or "system jarvis" in the user's own voice map to background.
@@ -743,7 +759,7 @@ def train_and_export(args: argparse.Namespace) -> None:
 
         bg_p99 = float(np.percentile(bg_min_sims, 99)) if len(bg_min_sims) else 0.30
         cmd_p10 = float(np.percentile(cmd_min_sims, 10))
-        floor_sim = 0.24 if name == "lockdown" else 0.20
+        floor_sim = 0.25 if name == "lockdown" else 0.20
         min_cmd_sim[name] = round(max(floor_sim, min(0.46, (bg_p99 + cmd_p10) * 0.5)), 3)
         print(f"  Split-Half OOD [{name}]: cmd_p10={cmd_p10:.3f}, bg_p99={bg_p99:.3f} -> gate={min_cmd_sim[name]}")
 
@@ -853,16 +869,26 @@ def train_and_export(args: argparse.Namespace) -> None:
         print(f"\nHard-Negative Mining (80ms BG+Wind): scanned {len(stream_neg_embs)} steps, mined {len(hard_idx)} spikes.")
         if len(hard_idx) > 0:
             hard_chunks.append(stream_neg_embs[hard_idx])
-    if len(oww_neg_val) > 0:
-        with torch.no_grad():
-            v_probs, _ = model(torch.from_numpy(oww_neg_val))
-            hard_v_idx = np.where(np.max(v_probs.numpy()[:, 1:], axis=1) >= 0.35)[0]
-        print(f"Hard-Negative Mining (OOW diverse speech): scanned {len(oww_neg_val)} windows, mined {len(hard_v_idx)} spikes.")
-        # Hold out half of oww_neg_val strictly untouched for honest final reporting; only mine first half if needed
-        half_v = len(oww_neg_val) // 2
-        safe_v_idx = hard_v_idx[hard_v_idx < half_v]
-        if len(safe_v_idx) > 0:
-            hard_chunks.append(oww_neg_val[safe_v_idx])
+    if not args.skip_oww_neg:
+        oww_arr = np.load(str(oww_path), mmap_mode="r")
+        oww_split = int(oww_arr.shape[0] * 0.72)
+        contig_count = min(250000, oww_split - EMB_SEQ_LEN)
+        if contig_count > 0:
+            contig_wins = np.lib.stride_tricks.sliding_window_view(
+                oww_arr[: contig_count + EMB_SEQ_LEN - 1],
+                (EMB_SEQ_LEN, EMB_DIM),
+            )[:, 0, :, :]
+            with torch.no_grad():
+                c_probs_list = []
+                for cs in range(0, len(contig_wins), 4096):
+                    chunk = torch.from_numpy(np.ascontiguousarray(contig_wins[cs : cs + 4096], dtype=np.float32))
+                    cp, _ = model(chunk)
+                    c_probs_list.append(cp.numpy()[:, 1:])
+                c_probs = np.concatenate(c_probs_list, axis=0)
+                hard_c_idx = np.where(np.max(c_probs, axis=1) >= 0.15)[0]
+            print(f"Hard-Negative Mining (OOW contiguous 80ms stream): scanned {len(contig_wins)} steps, mined {len(hard_c_idx)} spikes.")
+            if len(hard_c_idx) > 0:
+                hard_chunks.append(np.ascontiguousarray(contig_wins[hard_c_idx[:3500]], dtype=np.float32))
 
     if hard_chunks:
         mined = np.concatenate(hard_chunks, axis=0)
