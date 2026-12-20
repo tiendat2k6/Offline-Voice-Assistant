@@ -300,6 +300,8 @@ class CustomKwsEngine(
             val pcmRing = ShortArray(DEBUG_RING_SAMPLES)
             var pcmRingWritePos = 0
             var pcmRingFilled = 0
+            val recentStepRms = FloatArray(20) // ~1.6s window RMS history so trailing quiet frames keep speech energy
+            var rmsWritePos = 0
 
             var zeroFrameStreak = 0
             var wasMuted = false
@@ -320,10 +322,12 @@ class CustomKwsEngine(
                         melRing.fill(0f)
                         embRing.fill(0f)
                         pcmRing.fill(0)
+                        recentStepRms.fill(0f)
                         melFilledFrames = 0
                         embFilledSteps = 0
                         pcmRingWritePos = 0
                         pcmRingFilled = 0
+                        rmsWritePos = 0
                         decisionTracker.reset()
                         wasMuted = true
                     }
@@ -382,6 +386,12 @@ class CustomKwsEngine(
                 System.arraycopy(melInputSamples, STEP_SAMPLES, overlapTail, 0, MEL_OVERLAP_SAMPLES)
                 val stepRms = sqrt(sqSum / STEP_SAMPLES)
                 SherpaVoiceEngine.DebugState.rms = stepRms
+                recentStepRms[rmsWritePos] = stepRms
+                rmsWritePos = (rmsWritePos + 1) % recentStepRms.size
+                var windowPeakRms = stepRms
+                for (r in recentStepRms) {
+                    if (r > windowPeakRms) windowPeakRms = r
+                }
 
                 val newMelFrames = runMelSpectrogram(melInputSamples) // 8 * 32 floats
                 appendMelFrames(melRing, newMelFrames)
@@ -394,7 +404,7 @@ class CustomKwsEngine(
                 if (embFilledSteps < EMB_SEQ_LEN) continue
 
                 val (probs, sims) = runClassifierHead(embRing)
-                val decision = decisionTracker.update(probs, System.currentTimeMillis(), sims, stepRms)
+                val decision = decisionTracker.update(probs, System.currentTimeMillis(), sims, windowPeakRms)
                 SherpaVoiceEngine.DebugState.vadActive = decision.topLabel != "background"
                 SherpaVoiceEngine.DebugState.lastTranscript =
                     "${decision.topLabel} (${"%.2f".format(decision.topScore)} | s=${"%.2f".format(decision.topSimilarity)})"

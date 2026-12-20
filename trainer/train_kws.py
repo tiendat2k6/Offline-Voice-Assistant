@@ -351,16 +351,27 @@ def augment_positive(
 ) -> np.ndarray:
     x = clip.copy()
 
-    # Mild speed/pitch warp (0.92x - 1.08x)
-    speed = rng.uniform(0.92, 1.08)
+    # Mild speed/pitch warp (0.91x - 1.09x)
+    speed = rng.uniform(0.91, 1.09)
     if len(x) > 400 and abs(speed - 1.0) > 0.01:
         new_len = max(400, int(len(x) / speed))
         old_grid = np.linspace(0.0, 1.0, len(x), endpoint=False)
         new_grid = np.linspace(0.0, 1.0, new_len, endpoint=False)
         x = np.interp(new_grid, old_grid, x).astype(np.float32)
 
-    # Simulate close, normal, and moderate far-field levels without drowning speech in noise
-    gain = rng.choice([rng.uniform(0.35, 0.58), rng.uniform(0.60, 1.0), rng.uniform(1.0, 1.38)])
+    # Simulate off-axis / turned-head muffle (high-frequency rolloff + small-room bounce) on 40% of variants
+    if rng.random() < 0.40 and len(x) > 1600:
+        cutoff = rng.uniform(2200.0, 4200.0)
+        b_lp, a_lp = signal.butter(2, cutoff / (SAMPLE_RATE / 2), "low")
+        x = signal.lfilter(b_lp, a_lp, x).astype(np.float32)
+        delay = rng.randint(180, 520)  # 11ms - 32ms small-room bounce
+        if delay < len(x):
+            echo = np.zeros_like(x)
+            echo[delay:] = x[:-delay] * rng.uniform(0.15, 0.35)
+            x = x + echo
+
+    # Cover far/off-axis quiet voice (0.20x - 0.42x), normal, and close mic levels
+    gain = rng.choice([rng.uniform(0.20, 0.42), rng.uniform(0.45, 0.90), rng.uniform(0.90, 1.35)])
     x = x * gain
 
     window = place_in_window(x, rng, tail_padding_range=(int(0.04 * SAMPLE_RATE), int(0.38 * SAMPLE_RATE)))
@@ -579,7 +590,7 @@ def sample_oww_negative_embeddings(
 
 def default_threshold_for(label: str) -> float:
     if label == "lockdown":
-        return 0.91
+        return 0.90
     if label == "lock_screen":
         return 0.88
     return 0.84
@@ -759,7 +770,7 @@ def train_and_export(args: argparse.Namespace) -> None:
 
         bg_p99 = float(np.percentile(bg_min_sims, 99)) if len(bg_min_sims) else 0.30
         cmd_p10 = float(np.percentile(cmd_min_sims, 10))
-        floor_sim = 0.25 if name == "lockdown" else 0.20
+        floor_sim = 0.21 if name == "lockdown" else 0.18
         min_cmd_sim[name] = round(max(floor_sim, min(0.46, (bg_p99 + cmd_p10) * 0.5)), 3)
         print(f"  Split-Half OOD [{name}]: cmd_p10={cmd_p10:.3f}, bg_p99={bg_p99:.3f} -> gate={min_cmd_sim[name]}")
 
