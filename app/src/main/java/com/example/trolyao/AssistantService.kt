@@ -139,7 +139,7 @@ class AssistantService : AccessibilityService() {
     private var cameraManager: CameraManager? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
-    private var isPaused = false
+    private var isPaused = true
     private var isFlashOn = false
 
     private val handler = Handler(Looper.getMainLooper())
@@ -149,6 +149,17 @@ class AssistantService : AccessibilityService() {
 
     private val PC_COMMAND_URL = BuildConfig.PC_COMMAND_URL
     private val AUTH_TOKEN = BuildConfig.AUTH_TOKEN
+
+    private val LAN_SYNC_PORT = 8765
+    @Volatile
+    private var isLanServerRunning = false
+    private var lanServerSocket: java.net.ServerSocket? = null
+    private val phoneRegisterRunnable = object : Runnable {
+        override fun run() {
+            registerPhoneEndpointAsync()
+            handler.postDelayed(this, 180_000L)
+        }
+    }
 
     private var isLocked = false
     private var blackoutEndMs = 0L
@@ -167,19 +178,30 @@ class AssistantService : AccessibilityService() {
             when (intent?.action) {
                 "ACTION_TOGGLE_JARVIS" -> {
                     isPaused = !isPaused
-                    voiceEngine?.isPaused = isPaused
                     updateNotification()
                     if (isPaused) {
+                        voiceEngine?.stop()
+                        voiceEngine = null
+                        SherpaVoiceEngine.DebugState.engineStatus = "SLEEPING (MIC OFF)"
                         speak("Entering hibernate mode.")
-                        Log.d("JARVIS_DEBUG", "Hệ thống tạm dừng (Sleep)")
+                        Log.d("JARVIS_DEBUG", "Hệ thống tạm dừng (Sleep - đã tắt mic)")
                     } else {
+                        val hasMic = ContextCompat.checkSelfPermission(
+                            this@AssistantService,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasMic) {
+                            initVoiceEngine()
+                        } else {
+                            SherpaVoiceEngine.DebugState.engineStatus = "WAITING MIC PERMISSION"
+                        }
                         val report = "<speak>" +
                                 "Neural link established. " +
                                 "<prosody rate='1.2'>How can I help you, Sir?</prosody> " +
                             "</speak>"
 
                         speak(report)
-                        Log.d("JARVIS_DEBUG", "Hệ thống hoạt động trở lại")
+                        Log.d("JARVIS_DEBUG", "Hệ thống hoạt động trở lại (Mic ON)")
                     }
                 }
                 FrontLightActivity.ACTION_FRONT_LIGHT_CLOSED -> {
@@ -194,7 +216,7 @@ class AssistantService : AccessibilityService() {
                         voiceEngine = null
                         SherpaVoiceEngine.DebugState.engineStatus = "PAUSED (RECORDER)"
                         Log.d("JARVIS_DEBUG", "Tạm dừng voiceEngine để nhường mic cho VoiceSampleRecorder.")
-                    } else {
+                    } else if (!isPaused) {
                         val hasMic = ContextCompat.checkSelfPermission(
                             this@AssistantService,
                             Manifest.permission.RECORD_AUDIO
@@ -203,6 +225,8 @@ class AssistantService : AccessibilityService() {
                             initVoiceEngine()
                             Log.d("JARVIS_DEBUG", "Khởi động lại voiceEngine sau khi đóng VoiceSampleRecorder.")
                         }
+                    } else {
+                        SherpaVoiceEngine.DebugState.engineStatus = "SLEEPING (MIC OFF)"
                     }
                 }
             }
@@ -237,11 +261,19 @@ class AssistantService : AccessibilityService() {
             } else {
                 startForeground(NOTIFICATION_ID, buildNotification())
             }
-            initVoiceEngine() // Jarvis sẽ bắt đầu nghe ngay khi Silero VAD + Zipformer-VI load xong
+            if (!isPaused) {
+                initVoiceEngine()
+            } else {
+                SherpaVoiceEngine.DebugState.engineStatus = "SLEEPING (MIC OFF)"
+                Log.i("JARVIS_DEBUG", "Mặc định SLEEP: tắt micro phone KWS, giữ LAN sync & đọc thông báo.")
+            }
         } else {
             SherpaVoiceEngine.DebugState.engineStatus = "WAITING MIC PERMISSION"
             Log.w("JARVIS_DEBUG", "Chưa có quyền RECORD_AUDIO, bỏ qua startForeground(microphone).")
         }
+
+        startLanSyncServer()
+        handler.postDelayed(phoneRegisterRunnable, 1500L)
 
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Jarvis::WakeLock")
@@ -404,6 +436,127 @@ class AssistantService : AccessibilityService() {
             return true
         }
         return super.onKeyEvent(event)
+    }
+
+    private fun triggerBlackoutFromLaptop() {
+        if (isBlackoutRunning) {
+            speak("Blackout sequence is currently active. All external access remains restricted, Sir.")
+            return
+        }
+        isBlackoutRunning = true
+        val report = "<speak>" +
+                "Dopamine receptors stabilizing. <break time=\"800ms\"/> Neuro-reset is now in progress, Sir" +
+                "</speak>"
+        speak(report)
+        triggerPhoneBlackout(true)
+        handler.removeCallbacks(blackoutEndRunnable)
+        handler.postDelayed(blackoutEndRunnable, 600_000L)
+        Log.i("JARVIS_DEBUG", "Triggered phone blackout via Laptop LAN sync.")
+    }
+
+    private fun startLanSyncServer() {
+        if (isLanServerRunning) return
+        isLanServerRunning = true
+        Thread({
+            try {
+                val server = java.net.ServerSocket(LAN_SYNC_PORT).also { lanServerSocket = it }
+                Log.i("JARVIS_DEBUG", "LAN sync server listening on port $LAN_SYNC_PORT")
+                while (isLanServerRunning) {
+                    val client = try {
+                        server.accept()
+                    } catch (_: Exception) {
+                        break
+                    }
+                    Thread({
+                        handleLanClient(client)
+                    }, "Jarvis-LanClient").start()
+                }
+            } catch (e: Exception) {
+                Log.e("JARVIS_DEBUG", "LAN sync server error: ${e.message}")
+            }
+        }, "Jarvis-LanServer").start()
+    }
+
+    private fun handleLanClient(socket: java.net.Socket) {
+        try {
+            socket.soTimeout = 3000
+            val reader = socket.getInputStream().bufferedReader()
+            val requestLine = reader.readLine() ?: return
+            var token: String? = null
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isBlank()) break
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    val key = line.substring(0, colon).trim().lowercase(Locale.US)
+                    if (key == "x-token") {
+                        token = line.substring(colon + 1).trim()
+                    }
+                }
+            }
+            val parts = requestLine.split(" ")
+            val path = parts.getOrNull(1)?.substringBefore('?') ?: "/"
+            val (status, body) = when {
+                path == "/ping" -> "200 OK" to "{\"status\":\"alive\"}"
+                path == "/blackout" && token == AUTH_TOKEN -> {
+                    handler.post { triggerBlackoutFromLaptop() }
+                    "200 OK" to "{\"status\":\"blackout_started\"}"
+                }
+                path == "/blackout" -> "403 Forbidden" to "{\"error\":\"unauthorized\"}"
+                else -> "404 Not Found" to "{\"error\":\"not_found\"}"
+            }
+            val response = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+            socket.getOutputStream().write(response.toByteArray(Charsets.UTF_8))
+            socket.getOutputStream().flush()
+        } catch (_: Exception) {
+        } finally {
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun findLocalWifiIpv4(): String? {
+        return try {
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return null
+            var fallback: String? = null
+            for (iface in ifaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (addr in iface.inetAddresses) {
+                    if (addr is java.net.Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (iface.name.startsWith("wlan", ignoreCase = true)) {
+                            return ip
+                        }
+                        if (fallback == null) fallback = ip
+                    }
+                }
+            }
+            fallback
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun registerPhoneEndpointAsync() {
+        if (PC_COMMAND_URL.contains("da-an-roi-nha")) return
+        val ip = findLocalWifiIpv4() ?: return
+        val baseUrl = PC_COMMAND_URL.substringBeforeLast("/")
+        val regUrl = "$baseUrl/register_phone?ip=$ip&port=$LAN_SYNC_PORT"
+        Thread({
+            try {
+                val conn = java.net.URL(regUrl).openConnection() as java.net.HttpURLConnection
+                conn.requestMethod = "GET"
+                conn.setRequestProperty("x-token", AUTH_TOKEN)
+                conn.setRequestProperty("ngrok-skip-browser-warning", "true")
+                conn.connectTimeout = 4000
+                conn.readTimeout = 4000
+                conn.responseCode
+                conn.disconnect()
+            } catch (_: Exception) {
+            }
+        }, "Jarvis-RegisterPhone").start()
     }
 
     private fun triggerPcBlackout() {
@@ -623,6 +776,12 @@ class AssistantService : AccessibilityService() {
         if (activeInstance === this) {
             activeInstance = null
         }
+        isLanServerRunning = false
+        try {
+            lanServerSocket?.close()
+        } catch (_: Exception) {
+        }
+        lanServerSocket = null
         handler.removeCallbacksAndMessages(null)
         unregisterScreenOnReceiverSafe()
         unregisterReceiver(notificationReceiver)
