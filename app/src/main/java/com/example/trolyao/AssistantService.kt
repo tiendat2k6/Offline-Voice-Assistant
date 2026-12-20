@@ -40,8 +40,15 @@ class AssistantService : AccessibilityService() {
         @Volatile
         private var activeInstance: AssistantService? = null
 
-        fun requestBlackoutSnapBack() {
-            activeInstance?.snapBackBlackoutIfNeeded()
+        fun isBlackoutCurrentlyLocked(): Boolean = activeInstance?.isLocked == true
+
+        fun requestBlackoutSnapBack(delayMs: Long = 0L) {
+            val instance = activeInstance ?: return
+            if (delayMs <= 0L) {
+                instance.snapBackBlackoutIfNeeded()
+            } else {
+                instance.handler.postDelayed({ instance.snapBackBlackoutIfNeeded() }, delayMs)
+            }
         }
     }
 
@@ -89,7 +96,7 @@ class AssistantService : AccessibilityService() {
         val intent = Intent(this, BlackoutActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP
             )
             if (!animated) {
@@ -109,10 +116,11 @@ class AssistantService : AccessibilityService() {
 
     private fun snapBackBlackoutIfNeeded() {
         if (!isLocked) return
+        if (BlackoutActivity.isResumedOnScreen) return
         val now = System.currentTimeMillis()
         if (now < blackoutLockPhaseUntilMs) return
         if (!isScreenInteractive()) return
-        if (now - lastBlackoutSnapMs < 120L) return
+        if (now - lastBlackoutSnapMs < 650L) return
         lastBlackoutSnapMs = now
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -793,36 +801,25 @@ class AssistantService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!isLocked || event == null) return
+        if (BlackoutActivity.isResumedOnScreen) return
         val now = System.currentTimeMillis()
         if (now < blackoutLockPhaseUntilMs) return
         if (!isScreenInteractive()) return
 
-        val eventType = event.eventType
-        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED
-        ) {
+        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             return
         }
 
-        val eventPkg = event.packageName?.toString()
-        val activePkg = rootInActiveWindow?.packageName?.toString()
-
-        val windowChangedAway =
-            eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                eventPkg != null &&
-                eventPkg != packageName
-
-        val activeRootChangedAway =
-            activePkg != null &&
-                activePkg != packageName
-
-        if (windowChangedAway || activeRootChangedAway) {
-            Log.d(
-                "JARVIS_BLACKOUT",
-                "Blocking escape: type=$eventType eventPkg=$eventPkg activePkg=$activePkg"
-            )
-            snapBackBlackoutIfNeeded()
+        val eventPkg = event.packageName?.toString() ?: return
+        if (eventPkg == packageName || eventPkg == "com.android.systemui") {
+            return
         }
+
+        Log.d(
+            "JARVIS_BLACKOUT",
+            "Blocking escape: type=${event.eventType} eventPkg=$eventPkg"
+        )
+        snapBackBlackoutIfNeeded()
     }
     override fun onInterrupt() {}
 }

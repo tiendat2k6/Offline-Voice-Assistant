@@ -25,15 +25,36 @@ class BlackoutActivity : AppCompatActivity() {
     companion object {
         const val ACTION_CLOSE_BLACKOUT = "com.example.trolyao.ACTION_CLOSE_BLACKOUT"
         const val EXTRA_DURATION_MS = "extra_duration_ms"
+
+        @Volatile
+        var isResumedOnScreen: Boolean = false
+            private set
     }
 
     private var timer: CountDownTimer? = null
+    private lateinit var timerView: TextView
     private val closeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == ACTION_CLOSE_BLACKOUT) {
                 finish()
             }
         }
+    }
+
+    private fun startOrResetCountdown(durationMs: Long) {
+        timer?.cancel()
+        timer = object : CountDownTimer(durationMs.coerceAtLeast(1000L), 1000L) {
+            override fun onTick(millisUntilFinished: Long) {
+                val totalSec = millisUntilFinished / 1000
+                val min = totalSec / 60
+                val sec = totalSec % 60
+                timerView.text = String.format("NEURO-RESET  %02d:%02d", min, sec)
+            }
+
+            override fun onFinish() {
+                finish()
+            }
+        }.start()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -151,7 +172,7 @@ class BlackoutActivity : AppCompatActivity() {
             }
         }
 
-        val timerView = TextView(this).apply {
+        timerView = TextView(this).apply {
             textSize = 22f
             setTextColor(Color.parseColor("#E0F2F1"))
             typeface = Typeface.MONOSPACE
@@ -206,16 +227,15 @@ class BlackoutActivity : AppCompatActivity() {
             repeatCount = android.animation.ValueAnimator.INFINITE
         }
 
-        val powerManager = getSystemService(POWER_SERVICE) as android.os.PowerManager
         val focusListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
             if (hasFocus) {
                 hideBars()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                     setTurnScreenOn(false)
                 }
-            } else if (!isFinishing && !isDestroyed && powerManager.isInteractive) {
-                AssistantService.requestBlackoutSnapBack()
             }
+            // Không snap-back từ onWindowFocusChanged vì SystemUI/Lockscreen trên ColorOS
+            // thường lấy focus thoáng qua dù BlackoutActivity vẫn đang ở trên cùng.
         }
 
         root.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
@@ -246,18 +266,7 @@ class BlackoutActivity : AppCompatActivity() {
             }
         })
 
-        timer = object : CountDownTimer(durationMs, 1000L) {
-            override fun onTick(millisUntilFinished: Long) {
-                val totalSec = millisUntilFinished / 1000
-                val min = totalSec / 60
-                val sec = totalSec % 60
-                timerView.text = String.format("NEURO-RESET  %02d:%02d", min, sec)
-            }
-
-            override fun onFinish() {
-                finish()
-            }
-        }.start()
+        startOrResetCountdown(durationMs)
 
         ContextCompat.registerReceiver(
             this,
@@ -267,7 +276,33 @@ class BlackoutActivity : AppCompatActivity() {
         )
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val durationMs = intent.getLongExtra(EXTRA_DURATION_MS, 600_000L)
+        startOrResetCountdown(durationMs)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isResumedOnScreen = true
+    }
+
+    override fun onPause() {
+        isResumedOnScreen = false
+        super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        val powerManager = getSystemService(POWER_SERVICE) as android.os.PowerManager
+        if (!isFinishing && !isDestroyed && powerManager.isInteractive && AssistantService.isBlackoutCurrentlyLocked()) {
+            AssistantService.requestBlackoutSnapBack(delayMs = 220L)
+        }
+    }
+
     override fun onDestroy() {
+        isResumedOnScreen = false
         timer?.cancel()
         try {
             unregisterReceiver(closeReceiver)
