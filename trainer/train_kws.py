@@ -391,7 +391,7 @@ def augment_positive(
         noise = np.convolve(white, np.array([0.5, 0.35, 0.15], dtype=np.float32), mode="same")
 
     noise_rms = float(np.sqrt(np.mean(noise**2)) + 1e-6)
-    snr_db = rng.uniform(10.0, 26.0)
+    snr_db = rng.choice([rng.uniform(2.0, 8.0), rng.uniform(8.0, 16.0), rng.uniform(16.0, 26.0)])
     target_noise_rms = speech_rms / (10.0 ** (snr_db / 20.0))
     window = window + noise * (target_noise_rms / noise_rms)
     return np.clip(window, -32768.0, 32767.0).astype(np.float32)
@@ -991,7 +991,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--export-dir", default=str(DEFAULT_EXPORT_DIR), help="Output directory for ONNX & labels.json")
     parser.add_argument("--android-assets-dir", default=str(DEFAULT_ANDROID_ASSETS_DIR), help="Android assets/kws dir")
     parser.add_argument("--epochs", type=int, default=30, help="Training epochs")
-    parser.add_argument("--aug-factor", type=int, default=16, help="Augmented variants per training recording")
+    parser.add_argument("--aug-factor", type=int, default=22, help="Augmented variants per training recording")
     parser.add_argument("--skip-tts", action="store_true", help="Skip downloading/synthesizing edge-tts negatives")
     parser.add_argument("--skip-oww-neg", action="store_true", help="Skip openWakeWord 176MB negative feature dataset")
     parser.add_argument("--oww-neg-train", type=int, default=8000, help="Count of openWakeWord negative windows for training")
