@@ -3,6 +3,7 @@ import java.util.Properties
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
+    id("com.google.gms.google-services")
 }
 
 android {
@@ -82,6 +83,10 @@ dependencies {
 
     // --- ONNX RUNTIME (CUSTOM TRAINED KWS CLASSIFIER) ---
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.17.1")
+
+    // --- FIREBASE CLOUD MESSAGING (EXTENSIBLE COMMAND BUS) ---
+    implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
+    implementation("com.google.firebase:firebase-messaging-ktx")
 
     // --- AUDIO & UTILS ---
     implementation("androidx.media:media:1.7.0")

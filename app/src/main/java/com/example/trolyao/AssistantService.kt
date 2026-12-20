@@ -57,6 +57,35 @@ class AssistantService : AccessibilityService() {
                 instance.endBlackoutNow(speakDone = true)
             }
         }
+
+        fun dispatchRemoteCommand(
+            context: Context,
+            command: RemoteCommand,
+            source: String,
+            attempt: Int = 0,
+        ) {
+            val instance = activeInstance
+            if (instance != null) {
+                instance.handler.post {
+                    instance.executeRemoteCommand(command, source)
+                }
+                return
+            }
+            if (attempt < 10) {
+                Handler(Looper.getMainLooper()).postDelayed({
+                    dispatchRemoteCommand(context, command, source, attempt + 1)
+                }, 200L)
+                return
+            }
+            if (command.cmd == "blackout") {
+                val intent = Intent(context, BlackoutActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    putExtra(BlackoutActivity.EXTRA_DURATION_MS, 600_000L)
+                    putExtra("EXTRA_WAKE_ON_START", true)
+                }
+                context.startActivity(intent)
+            }
+        }
     }
 
     init {
@@ -315,6 +344,7 @@ class AssistantService : AccessibilityService() {
             Log.w("JARVIS_DEBUG", "Chưa có quyền RECORD_AUDIO, bỏ qua startForeground(microphone).")
         }
 
+        CommandBus.ensureSubscribed(applicationContext)
         startLanSyncServer()
         handler.postDelayed(phoneRegisterRunnable, 1500L)
 
@@ -481,7 +511,28 @@ class AssistantService : AccessibilityService() {
         return super.onKeyEvent(event)
     }
 
-    private fun triggerBlackoutFromLaptop() {
+    private fun executeRemoteCommand(command: RemoteCommand, source: String) {
+        Log.i("JARVIS_DEBUG", "Executing remote command '${command.cmd}' via $source")
+        when (command.cmd) {
+            "blackout" -> triggerBlackoutFromLaptop(source)
+            "mute_10m" -> {
+                NotificationMuteManager.muteFor(600_000L)
+                speak("Notifications muted for ten minutes, Sir.")
+            }
+            "unmute" -> {
+                NotificationMuteManager.unmute()
+                speak("Notifications enabled, Sir.")
+            }
+            "speak" -> {
+                val text = command.args.optString("text", "").trim()
+                if (text.isNotEmpty()) speak(text)
+            }
+            "ping" -> Log.i("JARVIS_FCM", "Remote ping acknowledged via $source")
+            else -> Log.w("JARVIS_FCM", "Unknown remote command: ${command.cmd}")
+        }
+    }
+
+    private fun triggerBlackoutFromLaptop(source: String = "LAN") {
         if (isBlackoutRunning) {
             speak("Blackout sequence is currently active. All external access remains restricted, Sir.")
             return
@@ -494,7 +545,7 @@ class AssistantService : AccessibilityService() {
         triggerPhoneBlackout(true)
         handler.removeCallbacks(blackoutEndRunnable)
         handler.postDelayed(blackoutEndRunnable, 600_000L)
-        Log.i("JARVIS_DEBUG", "Triggered phone blackout via Laptop LAN sync.")
+        Log.i("JARVIS_DEBUG", "Triggered phone blackout via Laptop ($source).")
     }
 
     private fun startLanSyncServer() {
@@ -526,6 +577,7 @@ class AssistantService : AccessibilityService() {
             val reader = socket.getInputStream().bufferedReader()
             val requestLine = reader.readLine() ?: return
             var token: String? = null
+            var nonce: String? = null
             while (true) {
                 val line = reader.readLine() ?: break
                 if (line.isBlank()) break
@@ -534,6 +586,8 @@ class AssistantService : AccessibilityService() {
                     val key = line.substring(0, colon).trim().lowercase(Locale.US)
                     if (key == "x-token") {
                         token = line.substring(colon + 1).trim()
+                    } else if (key == "x-nonce") {
+                        nonce = line.substring(colon + 1).trim()
                     }
                 }
             }
@@ -542,7 +596,10 @@ class AssistantService : AccessibilityService() {
             val (status, body) = when {
                 path == "/ping" -> "200 OK" to "{\"status\":\"alive\"}"
                 path == "/blackout" && token == AUTH_TOKEN -> {
-                    handler.post { triggerBlackoutFromLaptop() }
+                    val isNew = nonce.isNullOrBlank() || CommandBus.markNonceIfNew(nonce)
+                    if (isNew) {
+                        handler.post { triggerBlackoutFromLaptop("LAN") }
+                    }
                     "200 OK" to "{\"status\":\"blackout_started\"}"
                 }
                 path == "/blackout" -> "403 Forbidden" to "{\"error\":\"unauthorized\"}"

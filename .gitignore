@@ -37,10 +37,12 @@ captures/
 *.ipr
 *.iws
 
-# Keystore files
+# Keystore & Firebase credentials
 *.jks
 *.keystore
 *.pem
+google-services.json
+*firebase-adminsdk*.json
 
 # Custom KWS voice trainer local data & virtualenv
 trainer/.venv/
