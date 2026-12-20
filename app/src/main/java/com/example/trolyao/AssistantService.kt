@@ -50,6 +50,13 @@ class AssistantService : AccessibilityService() {
                 instance.handler.postDelayed({ instance.snapBackBlackoutIfNeeded() }, delayMs)
             }
         }
+
+        fun notifyBlackoutTimerFinished() {
+            val instance = activeInstance ?: return
+            instance.handler.post {
+                instance.endBlackoutNow(speakDone = true)
+            }
+        }
     }
 
     init {
@@ -62,7 +69,11 @@ class AssistantService : AccessibilityService() {
 
     private val blackoutLaunchRunnable = Runnable {
         if (!isLocked) return@Runnable
-        val remaining = (blackoutEndMs - System.currentTimeMillis()).coerceAtLeast(1000L)
+        val remaining = blackoutEndMs - System.currentTimeMillis()
+        if (remaining <= 500L) {
+            endBlackoutNow(speakDone = true)
+            return@Runnable
+        }
         launchBlackoutActivity(remainingMs = remaining, wakeScreen = true, animated = true)
     }
 
@@ -70,9 +81,15 @@ class AssistantService : AccessibilityService() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_ON && isLocked) {
                 val now = System.currentTimeMillis()
-                if (now >= blackoutLockPhaseUntilMs) {
-                    val remaining = (blackoutEndMs - now).coerceAtLeast(1000L)
-                    launchBlackoutActivity(remainingMs = remaining, wakeScreen = false, animated = true)
+                if (now >= blackoutEndMs) {
+                    endBlackoutNow(speakDone = true)
+                    return
+                }
+                if (now >= blackoutLockPhaseUntilMs && !BlackoutActivity.isResumedOnScreen) {
+                    val remaining = blackoutEndMs - now
+                    if (remaining > 500L) {
+                        launchBlackoutActivity(remainingMs = remaining, wakeScreen = false, animated = true)
+                    }
                 }
             }
         }
@@ -116,8 +133,12 @@ class AssistantService : AccessibilityService() {
 
     private fun snapBackBlackoutIfNeeded() {
         if (!isLocked) return
-        if (BlackoutActivity.isResumedOnScreen) return
         val now = System.currentTimeMillis()
+        if (now >= blackoutEndMs) {
+            endBlackoutNow(speakDone = true)
+            return
+        }
+        if (BlackoutActivity.isResumedOnScreen) return
         if (now < blackoutLockPhaseUntilMs) return
         if (!isScreenInteractive()) return
         if (now - lastBlackoutSnapMs < 650L) return
@@ -126,7 +147,11 @@ class AssistantService : AccessibilityService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
         }
-        val remaining = (blackoutEndMs - now).coerceAtLeast(1000L)
+        val remaining = blackoutEndMs - now
+        if (remaining <= 500L) {
+            endBlackoutNow(speakDone = true)
+            return
+        }
         launchBlackoutActivity(remainingMs = remaining, wakeScreen = false, animated = false)
     }
 
@@ -175,9 +200,19 @@ class AssistantService : AccessibilityService() {
     // Biến trạng thái kiểm tra blackout_node.py
     private var isBlackoutRunning = false
     private val blackoutEndRunnable = Runnable {
-        speak("Your mind is now optimized, sir.")
+        endBlackoutNow(speakDone = true)
+    }
+
+    private fun endBlackoutNow(speakDone: Boolean) {
+        handler.removeCallbacks(blackoutEndRunnable)
+        val wasActive = isLocked || isBlackoutRunning
         isBlackoutRunning = false
-        triggerPhoneBlackout(false)
+        if (wasActive) {
+            triggerPhoneBlackout(false)
+            if (speakDone) {
+                speak("Your mind is now optimized, sir.")
+            }
+        }
     }
 
     // --- 1. TÍNH NĂNG ĐIỀU KHIỂN QUA THÔNG BÁO ---

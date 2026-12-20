@@ -52,6 +52,7 @@ class BlackoutActivity : AppCompatActivity() {
             }
 
             override fun onFinish() {
+                AssistantService.notifyBlackoutTimerFinished()
                 finish()
             }
         }.start()
