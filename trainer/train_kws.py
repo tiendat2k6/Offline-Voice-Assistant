@@ -591,9 +591,11 @@ def sample_oww_negative_embeddings(
 def default_threshold_for(label: str) -> float:
     if label == "lockdown":
         return 0.90
+    if label == "mute_notifications":
+        return 0.80
     if label in ("lock_screen", "time"):
         return 0.74
-    return 0.72
+    return 0.74
 
 
 def train_and_export(args: argparse.Namespace) -> None:
@@ -692,7 +694,7 @@ def train_and_export(args: argparse.Namespace) -> None:
                 partial = raw[: int(n * frac)]
                 self_hard_neg_clips.append(partial)
                 neg_pool.append(place_in_window(partial, rng, tail_padding_range=(0, SAMPLE_RATE // 2)))
-            for frac in (0.45, 0.58):
+            for frac in (0.45, 0.56, 0.66):
                 tail = raw[int(n * frac) :]
                 if len(tail) > SAMPLE_RATE // 5:
                     self_hard_neg_clips.append(tail)
@@ -705,6 +707,17 @@ def train_and_export(args: argparse.Namespace) -> None:
             swapped = np.concatenate([raw[int(n * 0.46) :], pause, raw[: int(n * 0.42)]])
             self_hard_neg_clips.append(swapped)
             neg_pool.append(place_in_window(swapped, rng, tail_padding_range=(0, SAMPLE_RATE // 3)))
+
+    for ex_name in sorted(excluded):
+        ex_dir = data_dir / ex_name
+        if not ex_dir.exists():
+            continue
+        for p in sorted(ex_dir.glob("*.wav")):
+            raw = trim_silence(load_wav_pcm16_scale(p))
+            if len(raw) > SAMPLE_RATE // 2:
+                tail = raw[int(len(raw) * 0.60) :]
+                self_hard_neg_clips.append(tail)
+                neg_pool.append(place_in_window(tail, rng, tail_padding_range=(0, SAMPLE_RATE // 3)))
 
     print(f"Generated {len(self_hard_neg_clips)} self-voice partial/swapped hard-negative clips.")
 
@@ -972,7 +985,11 @@ def train_and_export(args: argparse.Namespace) -> None:
         "labels": labels,
         "thresholds": {name: default_threshold_for(name) for name in labels if name != "background"},
         "min_similarities": {
-            name: (min_cmd_sim[name] if name == "lockdown" else min(min_cmd_sim[name], 0.12))
+            name: (
+                min_cmd_sim[name]
+                if name == "lockdown"
+                else (min(max(min_cmd_sim[name], 0.16), 0.18) if name == "mute_notifications" else min(min_cmd_sim[name], 0.12))
+            )
             for name in labels if name != "background"
         },
         "consecutive_hits": {name: (2 if name == "lockdown" else 1) for name in labels if name != "background"},

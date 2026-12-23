@@ -463,7 +463,7 @@ class AssistantService : AccessibilityService() {
     private fun activateTenMinuteNotificationSilence() {
         val durationMs = 600_000L
         NotificationMuteManager.muteFor(durationMs)
-        speak("Got it, Sir. Going silent.")
+        speak("Got it Sir, going silent.")
 
         var silencedSystemNotif = false
         val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager

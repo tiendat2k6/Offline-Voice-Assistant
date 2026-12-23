@@ -14,12 +14,12 @@
   ],
   "thresholds": {
     "lock_screen": 0.74,
-    "mute_notifications": 0.72,
+    "mute_notifications": 0.8,
     "time": 0.74
   },
   "min_similarities": {
     "lock_screen": 0.12,
-    "mute_notifications": 0.12,
+    "mute_notifications": 0.18,
     "time": 0.12
   },
   "consecutive_hits": {
