@@ -143,11 +143,11 @@ class KwsDecisionTracker(
         }
         val requiredHits = config.consecutiveHits[topLabel] ?: when (topLabel) {
             "lockdown" -> 3
-            else -> 1
+            else -> 2
         }
         val requiredSim = config.minSimilarities[topLabel] ?: 0.12f
 
-        if (requiredHits == 1) {
+        if (requiredHits <= 2) {
             val peakScore = recentScores[topLabel]?.maxOrNull() ?: topScore
             val peakMargin = recentMargins[topLabel]?.maxOrNull() ?: (topScore - bgScore)
             val peakSim = if (similarities != null) (recentSims[topLabel]?.maxOrNull() ?: topSim) else 1.0f
@@ -160,6 +160,18 @@ class KwsDecisionTracker(
                 streakLabel = null
                 streakCount = 0
                 return Decision(topLabel, topScore, topSim, null)
+            }
+
+            if (requiredHits > 1) {
+                if (streakLabel == topLabel) {
+                    streakCount++
+                } else {
+                    streakLabel = topLabel
+                    streakCount = 1
+                }
+                if (streakCount < requiredHits) {
+                    return Decision(topLabel, topScore, topSim, null)
+                }
             }
         } else {
             if (topScore < requiredThreshold ||

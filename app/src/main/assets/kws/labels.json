@@ -23,8 +23,8 @@
     "time": 0.12
   },
   "consecutive_hits": {
-    "lock_screen": 1,
-    "mute_notifications": 1,
-    "time": 1
+    "lock_screen": 2,
+    "mute_notifications": 2,
+    "time": 2
   }
 }

@@ -992,7 +992,7 @@ def train_and_export(args: argparse.Namespace) -> None:
             )
             for name in labels if name != "background"
         },
-        "consecutive_hits": {name: (2 if name == "lockdown" else 1) for name in labels if name != "background"},
+        "consecutive_hits": {name: 2 for name in labels if name != "background"},
     }
     labels_json_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 

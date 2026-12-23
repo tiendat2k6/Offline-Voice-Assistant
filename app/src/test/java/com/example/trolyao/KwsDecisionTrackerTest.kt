@@ -86,4 +86,26 @@ class KwsDecisionTrackerTest {
         val d = tracker.update(floatArrayOf(0.08f, 0.736f), nowMs = 340L, similarities = floatArrayOf(0f, 0.215f), audioRms = 0.010f)
         assertEquals("lock_screen", d.triggeredIntent)
     }
+
+    @Test
+    fun twoHitAlignedCommandBlocksSingleFrameSpikeAndTriggersOnSecondFrame() {
+        val cfgJson = """
+            {
+              "labels": ["background", "mute_notifications"],
+              "thresholds": { "mute_notifications": 0.80 },
+              "min_similarities": { "mute_notifications": 0.18 },
+              "consecutive_hits": { "mute_notifications": 2 }
+            }
+        """.trimIndent()
+        val tracker = KwsDecisionTracker(KwsConfig.fromJson(cfgJson))
+
+        // Single 80ms false spike (like false_mute_1458) must not trigger
+        assertNull(tracker.update(floatArrayOf(0.05f, 0.875f), nowMs = 100L, similarities = floatArrayOf(0f, 0.287f), audioRms = 0.008f).triggeredIntent)
+        assertNull(tracker.update(floatArrayOf(0.95f, 0.02f), nowMs = 180L, similarities = floatArrayOf(0f, 0.0f), audioRms = 0.008f).triggeredIntent)
+
+        // Two consecutive aligned frames trigger cleanly
+        assertNull(tracker.update(floatArrayOf(0.02f, 0.92f), nowMs = 500L, similarities = floatArrayOf(0f, 0.05f), audioRms = 0.008f).triggeredIntent)
+        val hit = tracker.update(floatArrayOf(0.02f, 0.85f), nowMs = 580L, similarities = floatArrayOf(0f, 0.20f), audioRms = 0.008f)
+        assertEquals("mute_notifications", hit.triggeredIntent)
+    }
 }

@@ -831,7 +831,7 @@ class AssistantService : AccessibilityService() {
     private fun readCurrentTimePro() {
         val time = SimpleDateFormat("h:mm a", Locale.US).format(Date())
         val day = SimpleDateFormat("EEEE", Locale.US).format(Date())
-        speak("Current time is $time, on $day, Sir.")
+        speak("Current time is $time, on $day, Sir.", isInterrupt = true)
     }
 
     private fun openGoogleAssistant() {
