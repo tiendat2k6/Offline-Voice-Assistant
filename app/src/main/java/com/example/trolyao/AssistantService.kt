@@ -55,7 +55,7 @@ class AssistantService : AccessibilityService() {
         fun notifyBlackoutTimerFinished() {
             val instance = activeInstance ?: return
             instance.handler.post {
-                instance.endBlackoutNow(speakDone = true)
+                instance.endBlackoutNow(speakDone = false)
             }
         }
 
@@ -101,7 +101,7 @@ class AssistantService : AccessibilityService() {
         if (!isLocked) return@Runnable
         val remaining = blackoutEndMs - System.currentTimeMillis()
         if (remaining <= 500L) {
-            endBlackoutNow(speakDone = true)
+            endBlackoutNow(speakDone = false)
             return@Runnable
         }
         launchBlackoutActivity(remainingMs = remaining, wakeScreen = true, animated = true)
@@ -112,7 +112,7 @@ class AssistantService : AccessibilityService() {
             if (intent?.action == Intent.ACTION_SCREEN_ON && isLocked) {
                 val now = System.currentTimeMillis()
                 if (now >= blackoutEndMs) {
-                    endBlackoutNow(speakDone = true)
+                    endBlackoutNow(speakDone = false)
                     return
                 }
                 if (now >= blackoutLockPhaseUntilMs && !BlackoutActivity.isResumedOnScreen) {
@@ -165,7 +165,7 @@ class AssistantService : AccessibilityService() {
         if (!isLocked) return
         val now = System.currentTimeMillis()
         if (now >= blackoutEndMs) {
-            endBlackoutNow(speakDone = true)
+            endBlackoutNow(speakDone = false)
             return
         }
         if (BlackoutActivity.isResumedOnScreen) return
@@ -179,7 +179,7 @@ class AssistantService : AccessibilityService() {
         }
         val remaining = blackoutEndMs - now
         if (remaining <= 500L) {
-            endBlackoutNow(speakDone = true)
+            endBlackoutNow(speakDone = false)
             return
         }
         launchBlackoutActivity(remainingMs = remaining, wakeScreen = false, animated = false)
@@ -235,7 +235,7 @@ class AssistantService : AccessibilityService() {
     // Biến trạng thái kiểm tra blackout_node.py
     private var isBlackoutRunning = false
     private val blackoutEndRunnable = Runnable {
-        endBlackoutNow(speakDone = true)
+        endBlackoutNow(speakDone = false)
     }
 
     private fun endBlackoutNow(speakDone: Boolean) {
@@ -603,18 +603,13 @@ class AssistantService : AccessibilityService() {
 
     private fun triggerBlackoutFromLaptop(source: String = "LAN") {
         if (isBlackoutRunning) {
-            speak("Blackout sequence is currently active. All external access remains restricted, Sir.")
             return
         }
         isBlackoutRunning = true
-        val report = "<speak>" +
-                "Dopamine receptors stabilizing. <break time=\"800ms\"/> Neuro-reset is now in progress, Sir" +
-                "</speak>"
-        speak(report)
         triggerPhoneBlackout(true)
         handler.removeCallbacks(blackoutEndRunnable)
         handler.postDelayed(blackoutEndRunnable, 600_000L)
-        Log.i("JARVIS_DEBUG", "Triggered phone blackout via Laptop ($source).")
+        Log.i("JARVIS_DEBUG", "Triggered phone blackout silently via Laptop ($source).")
     }
 
     private fun startLanSyncServer() {
