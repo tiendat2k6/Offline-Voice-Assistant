@@ -14,6 +14,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -203,6 +204,11 @@ class AssistantService : AccessibilityService() {
 
     private var isPaused = true
     private var isFlashOn = false
+    private var savedNotifStreamVolume: Int? = null
+    private var savedInterruptionFilter: Int? = null
+    private val restoreNotifAudioRunnable = Runnable {
+        restoreNotificationAudioIfSaved()
+    }
 
     private val handler = Handler(Looper.getMainLooper())
     private val systemTaskHandler = Handler(Looper.getMainLooper())
@@ -442,8 +448,7 @@ class AssistantService : AccessibilityService() {
             "override" -> startOverrideMode()
 
             "mute_notifications" -> {
-                NotificationMuteManager.muteFor(600_000L)
-                speak("Notifications muted for ten minutes, Sir.")
+                activateTenMinuteNotificationSilence()
             }
 
             "trigger_assistant" -> {
@@ -451,6 +456,82 @@ class AssistantService : AccessibilityService() {
                 handler.postDelayed({
                     openGoogleAssistant()
                 }, 1000)
+            }
+        }
+    }
+
+    private fun activateTenMinuteNotificationSilence() {
+        val durationMs = 600_000L
+        NotificationMuteManager.muteFor(durationMs)
+        speak("Got it, Sir. Going silent.")
+
+        var silencedSystemNotif = false
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audioManager != null) {
+            try {
+                if (savedNotifStreamVolume == null) {
+                    savedNotifStreamVolume = audioManager.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
+                }
+                audioManager.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0)
+                silencedSystemNotif = audioManager.getStreamVolume(AudioManager.STREAM_NOTIFICATION) == 0
+                Log.i("JARVIS_DEBUG", "Muted STREAM_NOTIFICATION for 10m (saved=$savedNotifStreamVolume, ring=${audioManager.getStreamVolume(AudioManager.STREAM_RING)})")
+            } catch (e: Exception) {
+                Log.w("JARVIS_DEBUG", "Could not mute STREAM_NOTIFICATION directly: ${e.message}")
+            }
+        }
+
+        if (!silencedSystemNotif) {
+            val notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (notifManager != null && notifManager.isNotificationPolicyAccessGranted) {
+                try {
+                    if (savedInterruptionFilter == null) {
+                        savedInterruptionFilter = notifManager.currentInterruptionFilter
+                    }
+                    notifManager.setNotificationPolicy(
+                        NotificationManager.Policy(
+                            NotificationManager.Policy.PRIORITY_CATEGORY_CALLS or
+                                NotificationManager.Policy.PRIORITY_CATEGORY_REPEAT_CALLERS or
+                                NotificationManager.Policy.PRIORITY_CATEGORY_ALARMS,
+                            NotificationManager.Policy.PRIORITY_SENDERS_ANY,
+                            NotificationManager.Policy.PRIORITY_SENDERS_ANY
+                        )
+                    )
+                    notifManager.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
+                    Log.i("JARVIS_DEBUG", "Enabled DND priority (calls allowed) for 10m.")
+                } catch (e: Exception) {
+                    Log.w("JARVIS_DEBUG", "Could not set priority DND: ${e.message}")
+                }
+            }
+        }
+
+        handler.removeCallbacks(restoreNotifAudioRunnable)
+        handler.postDelayed(restoreNotifAudioRunnable, durationMs)
+    }
+
+    private fun restoreNotificationAudioIfSaved() {
+        handler.removeCallbacks(restoreNotifAudioRunnable)
+        val prevVol = savedNotifStreamVolume
+        if (prevVol != null) {
+            savedNotifStreamVolume = null
+            try {
+                val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                audioManager?.setStreamVolume(AudioManager.STREAM_NOTIFICATION, prevVol, 0)
+                Log.i("JARVIS_DEBUG", "Restored STREAM_NOTIFICATION volume to $prevVol")
+            } catch (e: Exception) {
+                Log.w("JARVIS_DEBUG", "Failed restoring STREAM_NOTIFICATION: ${e.message}")
+            }
+        }
+        val prevFilter = savedInterruptionFilter
+        if (prevFilter != null) {
+            savedInterruptionFilter = null
+            try {
+                val notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                if (notifManager != null && notifManager.isNotificationPolicyAccessGranted) {
+                    notifManager.setInterruptionFilter(prevFilter)
+                    Log.i("JARVIS_DEBUG", "Restored DND interruption filter to $prevFilter")
+                }
+            } catch (e: Exception) {
+                Log.w("JARVIS_DEBUG", "Failed restoring DND filter: ${e.message}")
             }
         }
     }
@@ -509,8 +590,7 @@ class AssistantService : AccessibilityService() {
         when (command.cmd) {
             "blackout" -> triggerBlackoutFromLaptop(source)
             "mute_10m" -> {
-                NotificationMuteManager.muteFor(600_000L)
-                speak("Notifications muted for ten minutes, Sir.")
+                activateTenMinuteNotificationSilence()
             }
             "speak" -> {
                 val text = command.args.optString("text", "").trim()
@@ -872,6 +952,7 @@ class AssistantService : AccessibilityService() {
         }
         lanServerSocket = null
         handler.removeCallbacksAndMessages(null)
+        restoreNotificationAudioIfSaved()
         unregisterScreenOnReceiverSafe()
         unregisterReceiver(notificationReceiver)
         wakeLock?.release()
