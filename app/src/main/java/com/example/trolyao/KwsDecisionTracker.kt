@@ -45,14 +45,15 @@ data class KwsConfig(
 
 /**
  * Smooths streaming probability frames from `commands_head.onnx` with per-command confidence
- * thresholds, centered-cosine OOD gating, background margin, consecutive-frame confirmation,
- * minimum RMS gate, and post-trigger cooldown.
+ * thresholds, centered-cosine OOD gating (supporting short alignment offset for 1-hit commands),
+ * background margin, consecutive-frame confirmation, minimum RMS gate, and post-trigger cooldown.
  */
 class KwsDecisionTracker(
     private val config: KwsConfig,
     private val minMarginOverBackground: Float = 0.30f,
     private val cooldownMs: Long = 1500L,
-    private val minAudioRms: Float = 0.0014f
+    private val minAudioRms: Float = 0.0014f,
+    private val alignWindowFrames: Int = 6
 ) {
     data class Decision(
         val topLabel: String,
@@ -65,9 +66,24 @@ class KwsDecisionTracker(
     private var streakCount: Int = 0
     private var lastTriggerTimeMs: Long = Long.MIN_VALUE
 
+    private val recentScores = HashMap<String, ArrayDeque<Float>>()
+    private val recentSims = HashMap<String, ArrayDeque<Float>>()
+    private val recentMargins = HashMap<String, ArrayDeque<Float>>()
+
     fun reset() {
         streakLabel = null
         streakCount = 0
+        recentScores.clear()
+        recentSims.clear()
+        recentMargins.clear()
+    }
+
+    private fun pushBounded(map: HashMap<String, ArrayDeque<Float>>, key: String, value: Float) {
+        val q = map.getOrPut(key) { ArrayDeque(alignWindowFrames) }
+        if (q.size >= alignWindowFrames) {
+            q.removeFirst()
+        }
+        q.addLast(value)
     }
 
     fun update(
@@ -99,39 +115,72 @@ class KwsDecisionTracker(
             1.0f
         }
 
-        if (topIdx == bgIndex || audioRms < minAudioRms) {
+        if (audioRms < minAudioRms) {
             reset()
+            return Decision(topLabel, topScore, topSim, null)
+        }
+
+        for (i in config.labels.indices) {
+            if (i == bgIndex) continue
+            val label = config.labels[i]
+            val p = probabilities[i]
+            val s = if (similarities != null && similarities.size == probabilities.size) similarities[i] else 1.0f
+            pushBounded(recentScores, label, p)
+            pushBounded(recentSims, label, s)
+            pushBounded(recentMargins, label, p - bgScore)
+        }
+
+        if (topIdx == bgIndex) {
+            streakLabel = null
+            streakCount = 0
             return Decision(topLabel, topScore, topSim, null)
         }
 
         val requiredThreshold = config.thresholds[topLabel] ?: when (topLabel) {
             "lockdown" -> 0.94f
-            "lock_screen" -> 0.88f
-            else -> 0.84f
+            "lock_screen", "time" -> 0.74f
+            else -> 0.72f
         }
         val requiredHits = config.consecutiveHits[topLabel] ?: when (topLabel) {
-            "lockdown", "lock_screen" -> 3
-            else -> 2
+            "lockdown" -> 3
+            else -> 1
         }
-        val requiredSim = config.minSimilarities[topLabel] ?: 0.36f
+        val requiredSim = config.minSimilarities[topLabel] ?: 0.12f
 
-        if (topScore < requiredThreshold ||
-            (topScore - bgScore) < minMarginOverBackground ||
-            (similarities != null && topSim < requiredSim)
-        ) {
-            reset()
-            return Decision(topLabel, topScore, topSim, null)
-        }
+        if (requiredHits == 1) {
+            val peakScore = recentScores[topLabel]?.maxOrNull() ?: topScore
+            val peakMargin = recentMargins[topLabel]?.maxOrNull() ?: (topScore - bgScore)
+            val peakSim = if (similarities != null) (recentSims[topLabel]?.maxOrNull() ?: topSim) else 1.0f
 
-        if (streakLabel == topLabel) {
-            streakCount++
+            if (topScore < 0.45f ||
+                peakScore < requiredThreshold ||
+                peakMargin < minMarginOverBackground ||
+                (similarities != null && peakSim < requiredSim)
+            ) {
+                streakLabel = null
+                streakCount = 0
+                return Decision(topLabel, topScore, topSim, null)
+            }
         } else {
-            streakLabel = topLabel
-            streakCount = 1
-        }
+            if (topScore < requiredThreshold ||
+                (topScore - bgScore) < minMarginOverBackground ||
+                (similarities != null && topSim < requiredSim)
+            ) {
+                streakLabel = null
+                streakCount = 0
+                return Decision(topLabel, topScore, topSim, null)
+            }
 
-        if (streakCount < requiredHits) {
-            return Decision(topLabel, topScore, topSim, null)
+            if (streakLabel == topLabel) {
+                streakCount++
+            } else {
+                streakLabel = topLabel
+                streakCount = 1
+            }
+
+            if (streakCount < requiredHits) {
+                return Decision(topLabel, topScore, topSim, null)
+            }
         }
 
         if (lastTriggerTimeMs != Long.MIN_VALUE && (nowMs - lastTriggerTimeMs) < cooldownMs) {

@@ -65,4 +65,25 @@ class KwsDecisionTrackerTest {
         val clearTime = tracker.update(floatArrayOf(0.05f, 0.02f, 0.03f, 0.90f), nowMs = 600L, similarities = goodSims)
         assertEquals("time", clearTime.triggeredIntent)
     }
+
+    @Test
+    fun singleHitCommandAllowsSmallAlignmentOffsetBetweenScoreAndSimilarity() {
+        val cfgJson = """
+            {
+              "labels": ["background", "lock_screen"],
+              "thresholds": { "lock_screen": 0.74 },
+              "min_similarities": { "lock_screen": 0.12 },
+              "consecutive_hits": { "lock_screen": 1 }
+            }
+        """.trimIndent()
+        val tracker = KwsDecisionTracker(KwsConfig.fromJson(cfgJson))
+
+        // Mimic live OPPO trace: score peaks at 0.979 while sim is negative, then sim climbs to +0.215
+        assertNull(tracker.update(floatArrayOf(0.01f, 0.979f), nowMs = 100L, similarities = floatArrayOf(0f, -0.180f), audioRms = 0.011f).triggeredIntent)
+        assertNull(tracker.update(floatArrayOf(0.02f, 0.914f), nowMs = 180L, similarities = floatArrayOf(0f, -0.069f), audioRms = 0.010f).triggeredIntent)
+        assertNull(tracker.update(floatArrayOf(0.05f, 0.775f), nowMs = 260L, similarities = floatArrayOf(0f, 0.080f), audioRms = 0.010f).triggeredIntent)
+
+        val d = tracker.update(floatArrayOf(0.08f, 0.736f), nowMs = 340L, similarities = floatArrayOf(0f, 0.215f), audioRms = 0.010f)
+        assertEquals("lock_screen", d.triggeredIntent)
+    }
 }
