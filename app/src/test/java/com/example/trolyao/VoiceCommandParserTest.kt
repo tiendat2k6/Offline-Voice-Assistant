@@ -32,7 +32,7 @@ class VoiceCommandParserTest {
         assertEquals(VoiceCommandParser.Result.IntentMatched("trigger_assistant"), VoiceCommandParser.parse("mở trợ lý google"))
         assertEquals(VoiceCommandParser.Result.IntentMatched("mute_notifications"), VoiceCommandParser.parse("tạm tắt thông báo"))
         assertEquals(VoiceCommandParser.Result.IntentMatched("mute_notifications"), VoiceCommandParser.parse("im lặng mười phút"))
-        assertEquals(VoiceCommandParser.Result.IntentMatched("unmute_notifications"), VoiceCommandParser.parse("bật đọc thông báo"))
+        assertEquals(VoiceCommandParser.Result.Ignored, VoiceCommandParser.parse("bật đọc thông báo"))
     }
 
     @Test

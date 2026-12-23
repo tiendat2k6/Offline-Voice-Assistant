@@ -441,16 +441,9 @@ class AssistantService : AccessibilityService() {
 
             "override" -> startOverrideMode()
 
-            "lockdown" -> triggerPcBlackout()
-
             "mute_notifications" -> {
                 NotificationMuteManager.muteFor(600_000L)
                 speak("Notifications muted for ten minutes, Sir.")
-            }
-
-            "unmute_notifications" -> {
-                NotificationMuteManager.unmute()
-                speak("Notifications enabled, Sir.")
             }
 
             "trigger_assistant" -> {
@@ -518,10 +511,6 @@ class AssistantService : AccessibilityService() {
             "mute_10m" -> {
                 NotificationMuteManager.muteFor(600_000L)
                 speak("Notifications muted for ten minutes, Sir.")
-            }
-            "unmute" -> {
-                NotificationMuteManager.unmute()
-                speak("Notifications enabled, Sir.")
             }
             "speak" -> {
                 val text = command.args.optString("text", "").trim()

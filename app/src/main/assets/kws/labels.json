@@ -8,15 +8,19 @@
   "embedding_dim": 96,
   "labels": [
     "background",
-    "lockdown"
+    "lock_screen",
+    "time"
   ],
   "thresholds": {
-    "lockdown": 0.9
+    "lock_screen": 0.88,
+    "time": 0.84
   },
   "min_similarities": {
-    "lockdown": 0.21
+    "lock_screen": 0.19,
+    "time": 0.18
   },
   "consecutive_hits": {
-    "lockdown": 2
+    "lock_screen": 3,
+    "time": 2
   }
 }

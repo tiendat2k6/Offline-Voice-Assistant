@@ -608,7 +608,8 @@ def train_and_export(args: argparse.Namespace) -> None:
     if not data_dir.exists():
         raise FileNotFoundError(f"Dataset directory not found: {data_dir}")
 
-    reserved = {"background", "negative", "negative_tts_cache"}
+    excluded = set(args.exclude or [])
+    reserved = {"background", "negative", "negative_tts_cache"} | excluded
     command_dirs = sorted(
         d for d in data_dir.iterdir()
         if d.is_dir() and d.name not in reserved and any(d.glob("*.wav"))
@@ -622,9 +623,9 @@ def train_and_export(args: argparse.Namespace) -> None:
     labels = ["background"] + [d.name for d in command_dirs]
     print(f"Discovered {len(command_dirs)} command classes: {labels[1:]}")
 
-    # Load background & negative recordings
+    # Load background, negative, and excluded command recordings as negative background
     bg_clips: list[np.ndarray] = []
-    for folder_name in ("background", "negative"):
+    for folder_name in ("background", "negative", *sorted(excluded)):
         folder = data_dir / folder_name
         if folder.exists():
             for wav_path in sorted(folder.glob("*.wav")):
@@ -996,6 +997,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--skip-oww-neg", action="store_true", help="Skip openWakeWord 176MB negative feature dataset")
     parser.add_argument("--oww-neg-train", type=int, default=8000, help="Count of openWakeWord negative windows for training")
     parser.add_argument("--oww-neg-val", type=int, default=3000, help="Count of unseen openWakeWord negative windows for val")
+    parser.add_argument("--exclude", nargs="*", default=[], help="Command folders to exclude from positive classes (kept as negative background)")
     parser.add_argument("--no-copy", action="store_true", help="Do not copy trained artifacts to Android assets")
     return parser.parse_args()
 

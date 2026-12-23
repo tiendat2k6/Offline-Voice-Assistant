@@ -71,7 +71,6 @@ class VoiceSampleRecorderActivity : AppCompatActivity() {
         CommandPreset("override", "Bật chế độ tập trung", 20),
         CommandPreset("trigger_relax", "Chế độ giải lao", 20),
         CommandPreset("mute_notifications", "Tạm tắt thông báo / Im lặng mười phút", 20),
-        CommandPreset("unmute_notifications", "Bật đọc thông báo", 15),
         CommandPreset("trigger_assistant", "Mở trợ lý Google", 20),
         CommandPreset("background", "Tạp âm phòng / nói chuyện bình thường", 5)
     )
