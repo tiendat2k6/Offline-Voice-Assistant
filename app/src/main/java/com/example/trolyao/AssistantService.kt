@@ -202,7 +202,7 @@ class AssistantService : AccessibilityService() {
     private var cameraManager: CameraManager? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
-    private var isPaused = true
+    private var isPaused = false
     private var isFlashOn = false
     private var savedNotifStreamVolume: Int? = null
     private var savedInterruptionFilter: Int? = null

@@ -9,18 +9,22 @@
   "labels": [
     "background",
     "lock_screen",
+    "mute_notifications",
     "time"
   ],
   "thresholds": {
-    "lock_screen": 0.88,
-    "time": 0.84
+    "lock_screen": 0.74,
+    "mute_notifications": 0.72,
+    "time": 0.74
   },
   "min_similarities": {
-    "lock_screen": 0.19,
-    "time": 0.18
+    "lock_screen": 0.12,
+    "mute_notifications": 0.12,
+    "time": 0.12
   },
   "consecutive_hits": {
-    "lock_screen": 3,
-    "time": 2
+    "lock_screen": 1,
+    "mute_notifications": 1,
+    "time": 1
   }
 }

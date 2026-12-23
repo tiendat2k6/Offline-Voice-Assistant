@@ -591,9 +591,9 @@ def sample_oww_negative_embeddings(
 def default_threshold_for(label: str) -> float:
     if label == "lockdown":
         return 0.90
-    if label == "lock_screen":
-        return 0.88
-    return 0.84
+    if label in ("lock_screen", "time"):
+        return 0.74
+    return 0.72
 
 
 def train_and_export(args: argparse.Namespace) -> None:
@@ -971,8 +971,11 @@ def train_and_export(args: argparse.Namespace) -> None:
         "embedding_dim": EMB_DIM,
         "labels": labels,
         "thresholds": {name: default_threshold_for(name) for name in labels if name != "background"},
-        "min_similarities": min_cmd_sim,
-        "consecutive_hits": {name: (2 if name == "lockdown" else (3 if name == "lock_screen" else 2)) for name in labels if name != "background"},
+        "min_similarities": {
+            name: (min_cmd_sim[name] if name == "lockdown" else min(min_cmd_sim[name], 0.12))
+            for name in labels if name != "background"
+        },
+        "consecutive_hits": {name: (2 if name == "lockdown" else 1) for name in labels if name != "background"},
     }
     labels_json_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
